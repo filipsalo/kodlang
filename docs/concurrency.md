@@ -590,7 +590,9 @@ thread running Kod has done so, or after 1 ms.
 
 Under a [simulation](simulation.md) there are no workers: `spawn worker`
 runs the call as a task of the simulated program, copying its arguments
-and result as a worker would, so that a seed replays the same run.
+and result as a worker would, so that a seed replays the same run. A child
+that `fork` made after the workers started has none of their threads, so it
+does the same.
 
 ### Limits
 

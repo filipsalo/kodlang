@@ -152,6 +152,10 @@ void *rc_alloc(int64_t size, int64_t mask) {
 }
 
 #define RC_BIG_BIT (1u << 23)
+/* The mask's bits for slots 0 to 20. */
+#define RC_SLOTS 0x1fffffu
+/* Bit 21 alone marks a weak box (kod_weak_box), so a copy (kod_send_copy) knows one. */
+#define RC_BOX_BIT (1u << 21)
 
 /* An object with references past slot 20. `desc` is a count of words, then that many
  * words of bits, one bit per 8-byte slot. */
@@ -231,7 +235,7 @@ __attribute__((preserve_most)) void rc_free_object(void *p) {
                 }
             }
         } else {
-            for (; mask; mask &= mask - 1) pending = rc_drop(lists, slots[__builtin_ctz(mask)], pending);
+            for (mask &= RC_SLOTS; mask; mask &= mask - 1) pending = rc_drop(lists, slots[__builtin_ctz(mask)], pending);
         }
         rc_give_back(lists, h);
     }
@@ -496,7 +500,7 @@ void *kod_weak_box(void *opt) {
     void *target = *(void **)opt;
     if (!rc_is_counted(target)) {
         /* Never freed, so its box never empties and needs no table. */
-        void **box = rc_alloc(8, 0);
+        void **box = rc_alloc(8, RC_BOX_BIT);
         *box = target;
         return box;
     }
@@ -507,7 +511,7 @@ void *kod_weak_box(void *opt) {
         return box;
     }
     if ((t->used + 1) * 3 > t->cap * 2) rc_weak_grow();
-    void **box = rc_alloc(8, 0);
+    void **box = rc_alloc(8, RC_BOX_BIT);
     *box = target;
     int64_t i = rc_weak_slot(target);
     t->keys[i] = target;
@@ -544,4 +548,123 @@ int64_t rc_live_bytes(void) {
         }
     }
     return bytes;
+}
+
+/* Sending a value to another thread (docs/concurrency.md, "How it works"): a
+ * copy of everything `root` reaches in the counted heap, made in this thread's
+ * heap and counted once for the caller, which hands it over whole. What is
+ * outside the counted heap (literals, vtables, a function's cell) is never
+ * changed, so it is shared as it is. Each object is copied once, so what was
+ * shared within the value is shared within the copy. A weak box arrives
+ * empty: what it refers to isn't sent. Iterative, as freeing is. */
+typedef struct {
+    void **from, **to;
+    int64_t cap, used;
+    void ***work;
+    int64_t work_cap, work_used;
+} RcCopy;
+
+static int64_t rc_copy_slot(RcCopy *c, void *p) {
+    uint64_t h = ((uint64_t)p >> 3) * 0x9E3779B97F4A7C15ULL;
+    int64_t i = (int64_t)(h >> 20) & (c->cap - 1);
+    while (c->from[i] && c->from[i] != p) i = (i + 1) & (c->cap - 1);
+    return i;
+}
+
+static void rc_copy_grow(RcCopy *c) {
+    void **from = c->from, **to = c->to;
+    int64_t cap = c->cap;
+    c->cap = cap ? cap * 2 : 64;
+    c->from = calloc((size_t)c->cap, sizeof(void *));
+    c->to = calloc((size_t)c->cap, sizeof(void *));
+    if (!c->from || !c->to) abort();
+    for (int64_t i = 0; i < cap; i++) {
+        if (from[i]) {
+            int64_t j = rc_copy_slot(c, from[i]);
+            c->from[j] = from[i];
+            c->to[j] = to[i];
+        }
+    }
+    free(from);
+    free(to);
+}
+
+/* A place in a copy that still holds the original's reference. */
+static void rc_copy_later(RcCopy *c, void **place) {
+    if (c->work_used == c->work_cap) {
+        c->work_cap = c->work_cap ? c->work_cap * 2 : 64;
+        c->work = realloc(c->work, (size_t)c->work_cap * sizeof(void **));
+        if (!c->work) abort();
+    }
+    c->work[c->work_used++] = place;
+}
+
+/* The copy of `p`, counted once more; its references still the original's,
+ * each place noted to be copied in turn. */
+static void *rc_copy_ref(RcCopy *c, void *p) {
+    if (!rc_is_counted(p)) return p;
+    if ((c->used + 1) * 3 > c->cap * 2) rc_copy_grow(c);
+    int64_t at = rc_copy_slot(c, p);
+    if (c->from[at]) {
+        rc_retain_c(c->to[at]);
+        return c->to[at];
+    }
+    RcHdr *h = (RcHdr *)p - 1;
+    int64_t payload = rc_class_size((int)(h->info & RC_CLASS_MASK)) - 8;
+    uint32_t mask = h->info >> 8;
+    void **q = (void **)rc_alloc_raw(payload, mask);
+    memcpy(q, p, (size_t)payload);
+    c->from[at] = p;
+    c->to[at] = q;
+    c->used++;
+    if (mask == RC_BOX_BIT) {
+        *q = NULL;
+    } else if (mask == 0 && payload >= 16 && (char *)q[0] == (char *)p + 16) {
+        /* A str or bytes: { buf, len } with the bytes after it in the block
+         * (kod_rt.h, kod_str_new). */
+        q[0] = (char *)q + 16;
+    } else if (mask & (1u << 22) && !(mask & RC_BIG_BIT)) {
+        /* An array: { ptr, len, cap }. Its buffer has one owner, so it is
+         * copied here, its elements after it. */
+        void **buf = (void **)q[0];
+        if (rc_is_counted(buf)) {
+            RcHdr *bh = (RcHdr *)buf - 1;
+            int64_t bytes = rc_class_size((int)(bh->info & RC_CLASS_MASK)) - 8;
+            void **nb = (void **)rc_alloc_raw(bytes, bh->info >> 8);
+            memcpy(nb, buf, (size_t)bytes);
+            q[0] = nb;
+            if (mask & (1u << 21)) {
+                int64_t n = (int64_t)q[1];
+                for (int64_t i = 0; i < n; i++) rc_copy_later(c, &nb[i]);
+            }
+        }
+    } else if (mask & RC_BIG_BIT) {
+        const int64_t *desc = *(const int64_t **)((char *)h + payload);
+        for (int64_t w = 0; w < desc[0]; w++) {
+            for (uint64_t bits = (uint64_t)desc[w + 1]; bits; bits &= bits - 1) {
+                rc_copy_later(c, &q[w * 64 + __builtin_ctzll(bits)]);
+            }
+        }
+    } else {
+        for (uint32_t m = mask & RC_SLOTS; m; m &= m - 1) rc_copy_later(c, &q[__builtin_ctz(m)]);
+    }
+    return q;
+}
+
+int64_t kod_send_copy(void *root) {
+    RcCopy c = {0};
+    void *out = rc_copy_ref(&c, root);
+    while (c.work_used > 0) {
+        void **place = c.work[--c.work_used];
+        *place = rc_copy_ref(&c, *place);
+    }
+    free(c.from);
+    free(c.to);
+    free(c.work);
+    return (int64_t)out;
+}
+
+/* What kod_send_copy made, taken over by the thread it was sent to. */
+void *kod_send_adopt(int64_t root) {
+    return (void *)root;
 }

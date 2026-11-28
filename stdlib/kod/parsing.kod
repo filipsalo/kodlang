@@ -1300,6 +1300,18 @@ type Parser = shared struct {
                         pat = self.named_pattern(name, :binding, span: self.expr_spans[callee])
                     }
                     .ImplicitVariant(name) -> pat = self.alloc_pattern(ast.Pattern.ImplicitEnumPat(variant_name: name, :bindings))
+                    .Binary(_lhs, op, _rhs) if op is .Index -> {
+                        // `W[T](w)`: a type pattern on an instance of a generic type.
+                        let type_id = self.type_of_expr(callee)
+                        if type_id < 0 or len(bindings) > 1 {
+                            return -1
+                        }
+                        mut binding = ""
+                        if len(bindings) == 1 {
+                            binding = bindings[0]
+                        }
+                        pat = self.type_pattern(type_id, :binding)
+                    }
                     else {
                         if len(bindings) <= 1 {
                             pat = self.note_qualified(self.variant_pattern(callee, :bindings), :callee)
@@ -1686,6 +1698,31 @@ type Parser = shared struct {
         return pat
     }
 
+    // The type an expression spells, as the callee of `W[T](w)` in an `is`
+    // pattern does: a name, or a name with type arguments, which parse as
+    // Index(Index(W, A), B). -1 when it spells none.
+    func type_of_expr(self, anon expr_id: int64) -> int64 {
+        let span = self.expr_spans[expr_id]
+        if self.exprs[expr_id] is .Ident(name) {
+            return self.alloc_type(ast.TypeExpr.Named(:name), :span)
+        }
+        mut args: [int64] = []
+        mut base = expr_id
+        for self.exprs[base] is .Binary(lhs, op, rhs) and op is .Index {
+            let arg = self.type_of_expr(rhs)
+            if arg < 0 {
+                return -1
+            }
+            args = [arg] + args
+            base = lhs
+        }
+        if len(args) == 0 {
+            return -1
+        }
+        let .Ident(name) = self.exprs[base] else { return -1 }
+        return self.alloc_type(ast.TypeExpr.Generic(:name, :args), :span)
+    }
+
     func named_pattern(self, anon name: str, binding: str, span: ast.Span) -> int64 {
         if name == "Some" {
             return self.alloc_pattern(ast.Pattern.SomePat(:binding))
@@ -1809,8 +1846,14 @@ type Parser = shared struct {
         // `.` (which would make it `Enum.Variant`). Codegen resolves the type.
         if self.at(.Identifier) and self.peek_kind_at(1) != .Dot {
             let span = self.here()
-            let name: str = self.expect_identifier()
-            let type_id = self.alloc_type(ast.TypeExpr.Named(:name), :span)
+            // `Name[Args]`, an instance of a generic type, is parsed as a type.
+            mut type_id = 0
+            if self.peek_kind_at(1) == .OpenBracket {
+                type_id = self.parse_type_expr_core()
+            } else {
+                let name: str = self.expect_identifier()
+                type_id = self.alloc_type(ast.TypeExpr.Named(:name), :span)
+            }
             if self.labelled_payload_ahead() {
                 let whole = f"__patfields{span.start}"
                 let fields = self.parse_field_payload(whole)
@@ -2219,6 +2262,12 @@ type Parser = shared struct {
     // function literal that captures the arguments, which codegen stores where
     // `spawn` is: `__spawnN_k` are names no source can use.
     func parse_spawn(self, anon span: ast.Span) -> int64 {
+        // `spawn worker f(x)` runs the call on another thread (docs/concurrency.md).
+        mut worker = false
+        if self.at(.Identifier) and self.peek().value == "worker" and self.peek_kind_at(1) == .Identifier {
+            self.advance()
+            worker = true
+        }
         mut detached = false
         if self.at(.Identifier) and self.peek().value == "detached" and self.peek_kind_at(1) == .Identifier {
             self.advance()
@@ -2254,9 +2303,13 @@ type Parser = shared struct {
         if detached {
             group = self.alloc_expr(ast.Expr.NoneLit, :span)
         }
-        let start = self.spawn_call("start", lit: lit, group: group, :span)
-        let start_none = self.spawn_call("start_none", lit: lit, group: group, :span)
-        return self.alloc_expr(ast.Expr.Spawn(:call, :decl_id, :start, :start_none, :detached), :span)
+        mut starts = "start"
+        if worker {
+            starts = "start_worker"
+        }
+        let start = self.spawn_call(starts, lit: lit, group: group, :span)
+        let start_none = self.spawn_call(f"{starts}_none", lit: lit, group: group, :span)
+        return self.alloc_expr(ast.Expr.Spawn(:call, :decl_id, :start, :start_none, :detached, :worker), :span)
     }
 
     // `#spawn.name(lit, group: group)`: a call into `tasks` for `spawn`.
@@ -5622,7 +5675,7 @@ type Renamer = shared struct {
             }
             .FuncLit(decl_id) -> self.literal(decl_id)
             // The arguments are read where `spawn` is; the literal reads the rest.
-            .Spawn(call, _decl_id, start, _start_none, _detached) -> {
+            .Spawn(call, _decl_id, start, _start_none, _detached, _worker) -> {
                 if self.p.exprs[call] is .Call(_callee, args) {
                     self.args(args)
                 }

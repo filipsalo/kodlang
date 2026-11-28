@@ -384,7 +384,74 @@ it: a recursion too deep for it stops the program, as on the first thread. A
 switch from one task to another costs about 50 ns, and starting a task about
 1 µs: the stacks of tasks that have ended are kept for new ones.
 
+## Workers
+
+`spawn worker f(args)` runs the call on another thread, a **worker**, so that
+the program uses more than one core ([design](concurrency.md#step-2-workers-that-share-nothing)):
+
+```kod
+import "tasks" { Task }
+
+func count_primes(anon from: int64, to: int64) -> int64 {
+    mut n = 0
+    for k in from..to {
+        mut prime = k > 1
+        mut d = 2
+        for d * d <= k and prime {
+            prime = k % d != 0
+            d += 1
+        }
+        if prime {
+            n += 1
+        }
+    }
+    return n
+}
+
+func main() -> int64 {
+    mut parts: [Task[int64]] = []
+    for p in 0..8 {
+        parts += [spawn worker count_primes(p * 100000, to: (p + 1) * 100000)]
+    }
+    mut total = 0
+    for t in parts {
+        total += t.wait()
+    }
+    print(total)
+    return 0
+}
+```
+
+The worker gets a copy of the arguments and the task gives back a copy of
+what the call returned; nothing else is shared, so a worker has its own
+module variables, each worked out from its initializer when the worker first
+reads it. Otherwise it is a task like another: it belongs to the function
+that spawned it, an error exit cancels it (on the worker too), a panic in it
+is the spawning task's, and `spawn worker detached f(args)` runs until its
+call returns or the program ends.
+
+- `f` is a named function (`count`, or `module.count`), not a method or a
+  function value, which could take what it refers to along.
+- The arguments and the result are numbers, `bool`, `str`, `bytes`, arrays,
+  `Map`s, `Set`s, tuples, plain structs, enums, optionals and unions of those,
+  or `T or Error`. Not a `shared struct`, a function value, or an interface
+  other than `Error`: the compiler says which type holds one.
+- There is one worker per core (`KOD_WORKERS` sets how many), started at the
+  first `spawn worker`; each call goes to the one running the fewest. A
+  copy costs about what building the value did, so a call should do more
+  work than its arguments take to copy.
+- Under a [simulation](simulation.md) the call runs as a task of the
+  program, on copies, so that a seed replays the same run. So it does with
+  `KOD_WORKERS=0`, and in a child that `fork` made after the workers had
+  started (the child has none of their threads). Such a call sees the module
+  variables of the thread it runs on.
+
+The program's first thread isn't a worker: it goes on with its own tasks.
+Eight `spawn worker` calls of a loop that takes 208 ms on one thread take
+33 ms on this Mac's 11 cores (5 performance, 6 efficiency), 6.3 times as
+fast; with `KOD_WORKERS=4`, 56 ms.
+
 ## What isn't built yet
 
-Tasks run on one thread; using several cores is
-[step 2](concurrency.md#building-it).
+Channels between workers: a worker gets its arguments and gives back a
+result ([step 2](concurrency.md#building-it)).

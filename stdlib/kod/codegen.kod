@@ -1609,7 +1609,7 @@ func inline_expr_size(anon p: parsing.Parser, anon id: int64) -> int64 {
         .AsOptional(value) -> return inline_expr_size(p, value)
         .Try(_inner) -> return -1
         .FuncLit(_decl_id) -> return -1
-        .Spawn(_call, _decl_id, _start, _start_none, _detached) -> return -1
+        .Spawn(_call, _decl_id, _start, _start_none, _detached, _worker) -> return -1
         .MatchExpr(_subject, _arms) -> return -1
         .OptionalMethodCall(_value, _method, _args) -> return -1
         else -> return 1
@@ -6279,6 +6279,14 @@ type Codegen = shared struct {
         if idx >= 0 {
             return idx
         }
+        // An instance of a generic struct, by the name struct_type_pattern gave it.
+        if type_name.contains("$") {
+            for i, s in self.structs {
+                if s.name == type_name {
+                    return i
+                }
+            }
+        }
         let dot = name_dot(type_name)
         if dot < 0 {
             return -1
@@ -8722,7 +8730,7 @@ type Codegen = shared struct {
         }
         if kind is .KInterface(_iface) {
             let target = self.union_pattern_kind(name)
-            if self.p.type_exprs[type_id] is .Named(_type_name) and (target is .KStruct(_s, _a) or self.kind_has_unknown(target)) {
+            if target is .KStruct(_s, _a) or (self.p.type_exprs[type_id] is .Named(_type_name) and self.kind_has_unknown(target)) {
                 return true
             }
             self.report_error(f"error: `{member}` can't test a `{shown}`; a downcast is to a struct" + self.error_pattern_hint(name, :subject_id), :span)
@@ -9540,7 +9548,7 @@ type Codegen = shared struct {
                 out += self.expr_writes(default, :name, :looped)
             }
             .OptionalDot(value, _f) -> out += self.expr_writes(value, :name, :looped)
-            .Spawn(call, _d, _s, _n, _det) -> out += self.expr_writes(call, :name, :looped)
+            .Spawn(call, _d, _s, _n, _det, _w) -> out += self.expr_writes(call, :name, :looped)
             else none
         }
         return out
@@ -12504,7 +12512,7 @@ type Codegen = shared struct {
                 return .VImm(value: 0)
             }
             .OptionalMethodCall(value, method, args) -> return self.compile_optional_method_call(value_id: value, :method, :args)
-            .Spawn(call, decl_id, start, start_none, detached) -> return self.compile_spawn(call, :decl_id, :start, :start_none, :detached, span: self.p.expr_spans[expr_id])
+            .Spawn(call, decl_id, start, start_none, detached, worker) -> return self.compile_spawn(call, :decl_id, :start, :start_none, :detached, :worker, span: self.p.expr_spans[expr_id])
             .FuncLit(decl_id) -> {
                 // The lambda was registered with a synthesised name
                 // and label during compile_module.
@@ -16137,13 +16145,16 @@ type Codegen = shared struct {
     // captures them from, the function's `#group` is made if this is its first
     // `spawn` to run, and the literal starts as a task of that group (of none,
     // detached). A `Task[T]` for a call that gives back a value, else nothing.
-    func compile_spawn(self, anon call: int64, decl_id: int64, start: int64, start_none: int64, detached: bool, span: ast.Span) -> Val {
+    func compile_spawn(self, anon call: int64, decl_id: int64, start: int64, start_none: int64, detached: bool, worker: bool, span: ast.Span) -> Val {
         let kind = self.spawn_kind(call, :decl_id)
         if kind is .KUnknown {
             self.report_error("error: cannot infer the type of the call `spawn` starts", :span)
             return .VImm(value: 0)
         }
-        let .Call(_callee, args) = self.p.exprs[call] else { return .VImm(value: 0) }
+        let .Call(callee, args) = self.p.exprs[call] else { return .VImm(value: 0) }
+        if worker and not self.check_worker_spawn(callee, :args, result: kind, :span) {
+            return .VImm(value: 0)
+        }
         let fd = self.p.func_decls[decl_id]
         for k, arg in args {
             let arg_kind = self.infer_kind(arg.value)
@@ -16170,6 +16181,106 @@ type Codegen = shared struct {
             return .VImm(value: 0)
         }
         return self.compile_expr(start)
+    }
+
+    // `spawn worker f(args)` (docs/concurrency.md, "What can be sent"): `f` is a
+    // named function, and the arguments and the result are of types a copy of
+    // which means the same. Reports what isn't; whether all is.
+    func check_worker_spawn(self, anon callee: int64, args: [ast.CallArg], result: TypeKind, span: ast.Span) -> bool {
+        mut named = false
+        if self.p.exprs[callee] is .Ident(name) {
+            named = self.var_index(name) < 0 and self.lookup_func(name) >= 0
+        } else if self.p.exprs[callee] is .Binary(lhs, op, rhs) and op is .Dot and self.p.exprs[lhs] is .Ident(module) and self.p.exprs[rhs] is .Ident(name) {
+            named = self.var_index(module) < 0 and self.lookup_import_fn(module, name) >= 0
+        }
+        if not named {
+            self.report_error("error: `spawn worker` takes a call of a named function, as in `spawn worker count(text)`: a method or a function value would take what it refers to along", span: self.p.expr_spans[callee])
+            return false
+        }
+        mut ok = true
+        for arg in args {
+            let kind = self.infer_kind(arg.value)
+            let why = self.unsendable(kind, seen: [])
+            if len(why) > 0 {
+                self.report_error(f"error: `spawn worker` can't send a `{self.kind_display(kind)}` to another thread: {why}", span: self.p.expr_spans[arg.value])
+                ok = false
+            }
+        }
+        let why = self.unsendable(result, seen: [])
+        if len(why) > 0 {
+            self.report_error(f"error: `spawn worker` can't send a `{self.kind_display(result)}` back from another thread: {why}", :span)
+            ok = false
+        }
+        return ok
+    }
+
+    // Why a value of `kind` can't be copied to another thread without changing
+    // what the program means, or "" when it can. `seen` holds the structs and
+    // enums being looked into, as `s<idx>` and `e<idx>`.
+    func unsendable(self, anon kind: TypeKind, seen: [str]) -> str {
+        match kind {
+            .KOptional(inner) -> return self.unsendable(inner, :seen)
+            .KArrayOptional(inner) -> return self.unsendable(inner, :seen)
+            .KArrayArray(inner) -> return self.unsendable(inner, :seen)
+            .KStruct(idx, _args) -> return self.unsendable_struct(idx, :seen)
+            .KArrayStruct(idx) -> return self.unsendable_struct(idx, :seen)
+            .KEnum(idx) -> return self.unsendable_enum(idx, :seen)
+            .KArrayEnum(idx) -> return self.unsendable_enum(idx, :seen)
+            .KInterface(idx) -> return self.unsendable_interface(idx)
+            .KArrayInterface(idx) -> return self.unsendable_interface(idx)
+            .KFunc(_p, _r) -> return "a function value can hold what it captured"
+            .KArrayFunc(_p, _r) -> return "a function value can hold what it captured"
+            else return ""
+        }
+    }
+
+    func unsendable_struct(self, anon idx: int64, seen: [str]) -> str {
+        let key = f"s{idx}"
+        if key in seen {
+            return ""
+        }
+        let s = self.structs[idx]
+        if s.shared {
+            return f"`{s.name}` is a shared struct, and the other thread would have a second one"
+        }
+        let inner = seen + [key]
+        for f in s.fields {
+            if f.weak {
+                return f"`{s.name}`'s field `{f.name}` is weak"
+            }
+            let why = self.unsendable(f.kind, seen: inner)
+            if len(why) > 0 {
+                return why
+            }
+        }
+        return ""
+    }
+
+    func unsendable_enum(self, anon idx: int64, seen: [str]) -> str {
+        let key = f"e{idx}"
+        if key in seen {
+            return ""
+        }
+        let inner = seen + [key]
+        for v in self.enums[idx].variants {
+            for k in v.field_kinds {
+                let why = self.unsendable(k, seen: inner)
+                if len(why) > 0 {
+                    return why
+                }
+            }
+        }
+        return ""
+    }
+
+    // An error is copied as the value it is; any other interface can hold a
+    // shared struct.
+    func unsendable_interface(self, anon idx: int64) -> str {
+        let name = self.iface_display_name(idx)
+        if name == "Error" {
+            return ""
+        }
+        return f"`{name}` is an interface, which can hold a shared struct"
     }
 
     // `#group = #spawn.group_of(#group)`: the function's group of tasks, made
@@ -18538,7 +18649,7 @@ type Codegen = shared struct {
                 }
                 return .KUnknown
             }
-            .Spawn(call, decl_id, start, _start_none, detached) -> {
+            .Spawn(call, decl_id, start, _start_none, detached, _worker) -> {
                 let result = self.spawn_kind(call, :decl_id)
                 if detached or result is .KVoid {
                     return .KVoid
@@ -24070,11 +24181,19 @@ type Codegen = shared struct {
     // On an interface, `T(b)` is the downcast to a struct `T`.
     func struct_type_pattern(self, anon pat: ast.Pattern, name: str, bindings: [str]) -> ast.Pattern {
         let type_id = parsing.str_to_int(name[2..])
-        let .Named(type_name) = self.p.type_exprs[type_id] else { return pat }
         mut binding = ""
         if len(bindings) == 1 {
             binding = bindings[0]
         }
+        // `W[T](w)`: the instance, by its name, in this instance of the
+        // function the pattern is in.
+        if self.p.type_exprs[type_id] is .Generic(_g, _args) {
+            if self.resolve_type(type_id) is .KStruct(idx, _a) {
+                return .TypePat(type_name: self.structs[idx].name, :binding)
+            }
+            return pat
+        }
+        let .Named(type_name) = self.p.type_exprs[type_id] else { return pat }
         let qual = self.type_qual(type_id)
         if len(qual) > 0 {
             return .TypePat(type_name: f"{qual}.{type_name}", :binding)

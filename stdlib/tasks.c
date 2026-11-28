@@ -5,6 +5,7 @@
  * Kod side's. */
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -148,7 +149,7 @@ static void kod_preempt_forked(void) {
     if (!kod_poll_sim) kod_poll_flag = 0;
 }
 
-static void kod_preempt_start(void) {
+static void kod_preempt_begin(void) {
     pthread_atfork(NULL, NULL, kod_preempt_forked);
     pthread_t ticker;
     pthread_attr_t attr;
@@ -156,4 +157,198 @@ static void kod_preempt_start(void) {
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     pthread_create(&ticker, &attr, kod_ticker, NULL);
     pthread_attr_destroy(&attr);
+}
+
+/* One ticker for all the threads. */
+static void kod_preempt_start(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, kod_preempt_begin);
+}
+
+/* Workers (docs/concurrency.md, step 2): threads with their own copy of
+ * __DATA,__kod_wdata, each running its own tasks. Threads are numbered: 0 is
+ * the program's first, 1 to kod_workers the workers. Each has an inbox, which
+ * other threads put messages in, and a pipe they write a byte to so that its
+ * scheduler wakes (stdlib/tasks.kod, _dispatch). */
+#include <fcntl.h>
+#include <string.h>
+#include <sys/sysctl.h>
+
+extern char kod_wdata_start __asm__("section$start$__DATA$__kod_wdata");
+extern char kod_wdata_end __asm__("section$end$__DATA$__kod_wdata");
+extern void *rc_free_lists[128];
+extern uint64_t kod_rkey;
+
+/* The section as it was before main, which each worker starts from. */
+static char *kod_wdata_template;
+
+/* A child made by fork once the workers have started has none of their
+ * threads: its calls run on its own thread (stdlib/tasks.kod, _on_worker).
+ * One made before starts workers of its own. */
+static int kod_workers_started = 0;
+static int kod_workers_forked = 0;
+
+static void kod_workers_fork_child(void) {
+    if (kod_workers_started) kod_workers_forked = 1;
+}
+
+__attribute__((constructor)) static void kod_wdata_keep(void) {
+    pthread_atfork(NULL, NULL, kod_workers_fork_child);
+    size_t n = (size_t)(&kod_wdata_end - &kod_wdata_start);
+    kod_wdata_template = malloc(n ? n : 1);
+    if (!kod_wdata_template) abort();
+    memcpy(kod_wdata_template, &kod_wdata_start, n);
+}
+
+typedef struct KodMsg {
+    struct KodMsg *next;
+    int64_t kind, id, root, from;
+} KodMsg;
+
+typedef struct {
+    pthread_mutex_t lock;
+    KodMsg *head, *tail;
+    int wake[2];
+    /* How many calls it is running, for kod_worker_pick. */
+    _Atomic int64_t load;
+} KodInbox;
+
+#define KOD_MAX_WORKERS 256
+static KodInbox kod_inboxes[KOD_MAX_WORKERS + 1];
+static int64_t kod_workers;
+static pthread_once_t kod_workers_once = PTHREAD_ONCE_INIT;
+
+/* This thread's number. */
+KOD_WDATA int64_t kod_thread_number = 0;
+
+extern void kod_tasks_worker_main(int64_t number) __asm__("$tasks$_worker_main");
+
+static void *kod_worker_thread(void *arg) {
+    int64_t number = (int64_t)arg;
+    size_t n = (size_t)(&kod_wdata_end - &kod_wdata_start);
+    char *mine = malloc(n ? n : 1);
+    if (!mine) abort();
+    memcpy(mine, kod_wdata_template, n);
+    int64_t bias = mine - &kod_wdata_start;
+    pthread_setspecific((pthread_key_t)kod_wkey, (void *)bias);
+    pthread_setspecific((pthread_key_t)kod_rkey, (char *)rc_free_lists + bias);
+    W(kod_thread_number) = number;
+    kod_tasks_worker_main(number);
+    return NULL;
+}
+
+static void kod_inbox_init(int64_t number) {
+    KodInbox *box = &kod_inboxes[number];
+    pthread_mutex_init(&box->lock, NULL);
+    if (pipe(box->wake) != 0) abort();
+    fcntl(box->wake[0], F_SETFD, FD_CLOEXEC);
+    fcntl(box->wake[1], F_SETFD, FD_CLOEXEC);
+    fcntl(box->wake[0], F_SETFL, O_NONBLOCK);
+    fcntl(box->wake[1], F_SETFL, O_NONBLOCK);
+}
+
+static void kod_workers_begin(void) {
+    int64_t n = -1;
+    const char *env = getenv("KOD_WORKERS");
+    if (env && *env) n = atoll(env);
+    if (n < 0 || (n == 0 && strcmp(env, "0") != 0)) {
+        int cores = 0;
+        size_t len = sizeof(cores);
+        if (sysctlbyname("hw.activecpu", &cores, &len, NULL, 0) != 0 || cores < 1) cores = 1;
+        n = cores;
+    }
+    if (n > KOD_MAX_WORKERS) n = KOD_MAX_WORKERS;
+    kod_workers_started = 1;
+    for (int64_t i = 0; i <= n; i++) kod_inbox_init(i);
+    kod_workers = n;
+    for (int64_t i = 1; i <= n; i++) {
+        pthread_t t;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        /* As much as the program's first thread has. */
+        pthread_attr_setstacksize(&attr, 8 << 20);
+        if (pthread_create(&t, &attr, kod_worker_thread, (void *)i) != 0) abort();
+        pthread_attr_destroy(&attr);
+    }
+}
+
+/* Starts the workers, the first time: how many there are, 0 when the calls
+ * are to run where they are sent from (KOD_WORKERS=0, or after fork). */
+int64_t kod_workers_start(void) {
+    if (kod_workers_forked) return 0;
+    pthread_once(&kod_workers_once, kod_workers_begin);
+    return kod_workers;
+}
+
+int64_t kod_thread_now(void) {
+    return W(kod_thread_number);
+}
+
+/* The descriptor thread `number`'s scheduler waits on for its inbox. */
+int64_t kod_inbox_fd(int64_t number) {
+    return kod_inboxes[number].wake[0];
+}
+
+/* Puts a message in thread `to`'s inbox, and wakes it. */
+void kod_inbox_post(int64_t to, int64_t kind, int64_t id, int64_t root, int64_t from) {
+    KodMsg *m = malloc(sizeof(KodMsg));
+    if (!m) abort();
+    m->next = NULL;
+    m->kind = kind;
+    m->id = id;
+    m->root = root;
+    m->from = from;
+    KodInbox *box = &kod_inboxes[to];
+    pthread_mutex_lock(&box->lock);
+    if (box->tail) {
+        box->tail->next = m;
+    } else {
+        box->head = m;
+    }
+    box->tail = m;
+    pthread_mutex_unlock(&box->lock);
+    /* A full pipe has wakings in it already. */
+    char byte = 1;
+    ssize_t r = write(box->wake[1], &byte, 1);
+    (void)r;
+}
+
+/* Takes the oldest message from thread `number`'s inbox into the four words
+ * at `out` (kind, id, root, from): 1, or 0 when there is none. */
+int64_t kod_inbox_take(int64_t number, int64_t *out) {
+    KodInbox *box = &kod_inboxes[number];
+    pthread_mutex_lock(&box->lock);
+    KodMsg *m = box->head;
+    if (m) {
+        box->head = m->next;
+        if (!box->head) box->tail = NULL;
+    }
+    pthread_mutex_unlock(&box->lock);
+    if (!m) return 0;
+    out[0] = m->kind;
+    out[1] = m->id;
+    out[2] = m->root;
+    out[3] = m->from;
+    free(m);
+    return 1;
+}
+
+/* The worker running the fewest calls, which is given one more. */
+int64_t kod_worker_pick(void) {
+    int64_t best = 1;
+    int64_t least = INT64_MAX;
+    for (int64_t i = 1; i <= kod_workers; i++) {
+        int64_t load = atomic_load(&kod_inboxes[i].load);
+        if (load < least) {
+            least = load;
+            best = i;
+        }
+    }
+    atomic_fetch_add(&kod_inboxes[best].load, 1);
+    return best;
+}
+
+void kod_worker_done(int64_t number) {
+    atomic_fetch_sub(&kod_inboxes[number].load, 1);
 }

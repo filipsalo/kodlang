@@ -1,0 +1,225 @@
+// `spawn worker` (docs/concurrency.md, step 2): calls run on other threads,
+// on copies of their arguments, and give back copies of what they return.
+import "io"
+import "libc"
+import "panics"
+import "posix"
+import "process"
+import "sim"
+import "stream" { IoError }
+import "tasks" { Task }
+import "time"
+import "time" { Duration }
+
+type Point = struct {
+    x: int64
+    y: int64
+}
+
+type Shape = enum {
+    Dot(at: Point)
+    Line(from: Point, to: Point)
+    Named(name: str, points: [Point])
+}
+
+type Tally = struct {
+    counts: Map[str, int64]
+    seen: [str]
+    best: (str, int64)?
+}
+
+func square(anon n: int64) -> int64 {
+    return n * n
+}
+
+func tally(anon words: [str]) -> Tally {
+    mut t = Tally(counts: Map[str, int64](), seen: [], best: none)
+    for w in words {
+        t.counts[w] = t.counts[w, default: 0] + 1
+        if t.counts[w] == 1 {
+            t.seen += [w]
+        }
+    }
+    mut best_n = 0
+    for w in t.seen {
+        let n = t.counts[w, default: 0]
+        if n > best_n {
+            best_n = n
+            t.best = (w, n)
+        }
+    }
+    return t
+}
+
+func moved(anon s: Shape, by: int64) -> Shape {
+    match s {
+        .Dot(at) -> return .Dot(at: Point(x: at.x + by, y: at.y + by))
+        .Line(from, to) -> return .Line(from: Point(x: from.x + by, y: from.y), to: Point(x: to.x + by, y: to.y))
+        .Named(name, points) -> {
+            mut out: [Point] = []
+            for p in points {
+                out += [Point(x: p.x + by, y: p.y + by)]
+            }
+            return .Named(name: f"{name}+{by}", points: out)
+        }
+    }
+}
+
+test "a worker's call gets copies of its arguments and gives back a copy of its result" {
+    let a = spawn worker square(12)
+    let words = ["a", "b", "a", "c", "a", "b"]
+    let b = spawn worker tally(words)
+    let c = spawn worker moved(.Named(name: "tri", points: [Point(x: 0, y: 0), Point(x: 1, y: 2)]), by: 10)
+    assert a.wait() == 144
+    let t = b.wait()
+    assert t.counts["a"] == 3 and t.counts["b"] == 2 and t.counts["c"] == 1
+    assert t.seen == ["a", "b", "c"]
+    assert t.best == ("a", 3)
+    let .Named(name, points) = c.wait() else { panic("not named") }
+    assert name == "tri+10"
+    assert points == [Point(x: 10, y: 10), Point(x: 11, y: 12)]
+    // What was sent is still the caller's, unchanged.
+    assert words == ["a", "b", "a", "c", "a", "b"]
+}
+
+func parse(anon text: str) -> int64 or Error {
+    if text.parse_int() is int64(n) {
+        return n
+    }
+    throw IoError(kind: .Other, op: "parse", errno: 0, detail: f"`{text}` isn't a number")
+}
+
+func sum_of(anon texts: [str]) -> int64 or Error {
+    mut running: [Task[int64 or Error]] = []
+    for t in texts {
+        running += [spawn worker parse(t)]
+    }
+    mut total = 0
+    for r in running {
+        total += try r.wait()
+    }
+    return total
+}
+
+test "an error a worker's call returns is the caller's" {
+    assert must sum_of(["1", "2", "39"]) == 42
+    let failed = sum_of(["1", "two"])
+    assert failed is Err(e) and e.to_str().contains("`two` isn't a number")
+}
+
+func boom(anon n: int64) -> int64 {
+    if n > 2 {
+        panic(f"too big: {n}")
+    }
+    return n
+}
+
+func boom_all() -> none {
+    let t = spawn worker boom(5)
+    let _ = t.wait()
+}
+
+test "a panic in a worker's call is the spawning task's, with the worker's backtrace" {
+    let caught = must panics.run(boom_all)
+    assert caught.message == "too big: 5"
+    assert caught.backtrace.contains("boom")
+}
+
+func nap(anon seconds: int64) -> int64 {
+    time.sleep(Duration(seconds: seconds))
+    return seconds
+}
+
+func give_up() -> int64 or Error {
+    let _t = spawn worker nap(30)
+    throw IoError(kind: .Other, op: "give up", errno: 0, detail: "on purpose")
+}
+
+test "an error exit cancels a worker's call, and waits for it" {
+    let t0 = time.monotonic_ns()
+    assert give_up() is Err(_)
+    assert time.monotonic_ns() - t0 < 5000000000
+}
+
+func add_up(anon from: int64, to: int64) -> int64 {
+    mut total = 0
+    for n in from..to {
+        total += n
+    }
+    return total
+}
+
+func split_sum(anon n: int64, parts: int64) -> int64 {
+    mut running: [Task[int64]] = []
+    for p in 0..parts {
+        running += [spawn worker add_up(p * n / parts, to: (p + 1) * n / parts)]
+    }
+    mut total = 0
+    for r in running {
+        total += r.wait()
+    }
+    return total
+}
+
+test "many calls, and calls a worker's call spawns on workers" {
+    assert split_sum(100000, parts: 1000) == 4999950000
+    let nested = spawn worker split_sum(100000, parts: 10)
+    assert nested.wait() == 4999950000
+}
+
+mut _greeting: str = "hello"
+
+func greeting() -> str {
+    return _greeting
+}
+
+test "a worker has module variables of its own" {
+    _greeting = "changed here"
+    let there = spawn worker greeting()
+    assert there.wait() == "hello"
+    assert greeting() == "changed here"
+}
+
+let _NOTE: str = "build/workers_test_detached.txt"
+
+func note(anon text: str) -> none {
+    assert io.write_file(_NOTE, text) == 0
+}
+
+test "a detached worker call runs on after its function" {
+    let _ = posix.remove(_NOTE)
+    spawn worker detached note("noted")
+    mut tries = 0
+    for not io.is_file(_NOTE) and tries < 500 {
+        time.sleep(Duration(ms: 10))
+        tries += 1
+    }
+    assert must io.read_file(_NOTE) == "noted"
+}
+
+test "under a simulation a worker's call runs as a task here, on copies" {
+    mut runs = 0
+    sim.run(count: 5, body: func() {
+        let t = spawn worker tally(["x", "y", "x"])
+        assert t.wait().counts["x"] == 2
+        runs += 1
+    })
+    assert runs == 5
+}
+
+test "with no workers, or in a child made by fork, a call runs here, on copies" {
+    let child = testing_fork_tally()
+    assert child == 2
+}
+
+// A child made by fork, after this process has started its workers, runs a
+// `spawn worker` call itself; its exit status is what the call counted.
+func testing_fork_tally() -> int64 {
+    let _warm = (spawn worker square(2)).wait()
+    let pid = libc.fork()
+    if pid == 0 {
+        let t = spawn worker tally(["x", "y", "x"])
+        libc.exit(t.wait().counts["x", default: 0])
+    }
+    return (must process.wait_status(pid, name: "child", hang: true)) >> 8
+}
