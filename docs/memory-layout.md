@@ -182,7 +182,9 @@ aren't atomic.
 
 Counted objects live in one reserved address range of 64 GB (`stdlib/rc.c`), so
 whether a pointer is counted is a check on its address, and string literals and
-vtables need no count. A program that fills the range stops with
+vtables need no count. Each thread takes 4 MB pieces of the range as it needs
+them (a larger object gets a piece of its own size) and has its own free
+lists. A program that fills the range stops with
 `rc: the counted heap is full`.
 
 The 8 bytes before an object hold its header:

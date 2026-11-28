@@ -689,6 +689,30 @@ func one_token(anon operand: str) -> bool {
 // stdlib/runtime.c).
 let UNWIND_VAR: int64 = 1073741824
 
+// What each thread has its own copy of (docs/concurrency.md, "How it works").
+let WDATA_SECTION: str = "__DATA,__kod_wdata"
+
+// The lines that put the address of `sym`, in WDATA_SECTION, for the thread
+// running in `dst`, through `tmp`: the image's address, plus the offset that
+// the thread's slot under the pthread key kod_wkey holds (stdlib/kod_wdata.h).
+func wdata_addr_lines(anon sym: str, dst: str, tmp: str) -> [str] {
+    return [
+        f"\tadrp {dst}, _kod_wkey@PAGE",
+        f"\tldr {dst}, [{dst}, _kod_wkey@PAGEOFF]",
+        arm64.inst(0xd53bd060 | reg_number(tmp), f"mrs {tmp}, tpidrro_el0"),
+        f"\tldr {tmp}, [{tmp}, {dst}, lsl #3]",
+        f"\tadrp {dst}, {sym}@PAGE",
+        f"\tadd {dst}, {dst}, {sym}@PAGEOFF",
+        f"\tadd {dst}, {dst}, {tmp}",
+    ]
+}
+
+// The number of the register `xN`.
+func reg_number(anon reg: str) -> int64 {
+    let Some(n) = reg[1..].parse_int() else { panic(f"compiler bug: `{reg}` isn't a register") }
+    return n
+}
+
 // The most instructions a body may have for promote_locals to try it.
 let PROMOTE_MAX_INSNS: int64 = 6000
 
@@ -3564,8 +3588,7 @@ type Codegen = shared struct {
             return .VReg(name: self.pool.alloc_reg())
         }
         self.out_buf.push_data(f"{at}:")
-        self.out_buf.push_data(f"\tadrp x16, {cell}@PAGE")
-        self.out_buf.push_data(f"\tadd x16, x16, {cell}@PAGEOFF")
+        self.push_wdata_addr(cell, dst: "x16", tmp: "x17")
         self.out_buf.push_data("\tldr x17, [x16]")
         self.out_buf.push_data("\tsub x17, x17, #1")
         self.out_buf.push_data(f"\tcbnz x17, {at}_first")
@@ -3573,12 +3596,25 @@ type Codegen = shared struct {
             let counted = if self.rc_heap_kind(kind) { 1 } else { 0 }
             self.poll_cold += [f"{at}_first:", f"\tadrp x16, {lbl}@PAGE", f"\tadd x16, x16, {lbl}@PAGEOFF", f"\tmov x17, #{counted}", "\tbl _kod_var_first", f"\tb {at}"]
         }
+        // x16 holds the cell's address, which the lines above worked out.
         let reg = self.pool.alloc_reg()
-        self.emit_op(.AddressPage, a: reg, b: f"{cell}@PAGE")
-        self.emit_op(.Add, a: reg, b: reg, c: f"{cell}@PAGEOFF")
-        self.emit_load(reg, base: reg, off: 8)
+        self.emit_load(reg, base: "x16", off: 8)
         self.rc_retain_kind(reg, :kind)
         return self.rc_temp_val(.VReg(name: reg), :kind)
+    }
+
+    // The address of `sym`, which is in __DATA,__kod_wdata, for the thread
+    // running (docs/concurrency.md, "How it works"): the image's, plus the
+    // offset under the pthread key kod_wkey (stdlib/kod_wdata.h), in `dst`,
+    // through `tmp`. As text, which the passes take as changing anything in
+    // memory.
+    func push_wdata_addr(self, anon sym: str, dst: str, tmp: str) -> none {
+        if not self.can_push() {
+            return
+        }
+        for line in wdata_addr_lines(sym, :dst, :tmp) {
+            self.out_buf.push_data(line)
+        }
     }
 
     // The value of the C variable `symbol` (an `extern let`), through the GOT,
@@ -3600,23 +3636,23 @@ type Codegen = shared struct {
         let ref = f"{lbl}$shared$in${self.path_prefix}"
         if not arrays.contains(self.shared_refs, ref) {
             self.shared_refs += [ref]
-            self.println("\t.data")
+            self.println(f"\t.section {WDATA_SECTION}")
             self.println("\t.p2align 3")
             self.println(f"{ref}:")
             self.println("\t.quad 0")
             self.println("\t.text")
         }
         let done = self.fresh("Lshared")
-        self.emit_op(.AddressPage, a: "x16", b: f"{ref}@PAGE")
-        self.emit_symbol_mem(load: true, reg: "x0", base: "x16", name: ref)
+        self.push_wdata_addr(ref, dst: "x16", tmp: "x17")
+        self.emit_load("x0", base: "x16")
         self.emit_jump_zero("x0", target: done, nonzero: true)
         self.emit_call(f"{lbl}$shared")
-        self.emit_op(.AddressPage, a: "x16", b: f"{ref}@PAGE")
-        self.emit_symbol_mem(load: false, reg: "x0", base: "x16", name: ref)
+        self.push_wdata_addr(ref, dst: "x16", tmp: "x17")
+        self.emit_store("x0", base: "x16")
         self.emit_mov("x17", src: "x0")
         self.emit_call("_rc_release_stub")
-        self.emit_op(.AddressPage, a: "x16", b: f"{ref}@PAGE")
-        self.emit_symbol_mem(load: true, reg: "x0", base: "x16", name: ref)
+        self.push_wdata_addr(ref, dst: "x16", tmp: "x17")
+        self.emit_load("x0", base: "x16")
         self.emit_label(done)
         return .VReg(name: "x0")
     }
@@ -20869,9 +20905,8 @@ type Codegen = shared struct {
             self.rc_release_x17()
             let cell = f"{lbl}$cell"
             let r = self.pool.alloc_reg()
-            self.emit_op(.AddressPage, a: r, b: f"{cell}@PAGE")
-            self.emit_op(.Add, a: r, b: r, c: f"{cell}@PAGEOFF")
-            self.emit_op(.Add, a: r, b: r, c: "#8")
+            self.push_wdata_addr(cell, dst: "x16", tmp: "x17")
+            self.emit_op(.Add, a: r, b: "x16", c: "#8")
             return r
         }
         match self.p.exprs[arr_id] {
@@ -21279,8 +21314,7 @@ type Codegen = shared struct {
         self.emit_ldr(self.find_var_offset(tmp), :reg)
         self.rc_retain_kind(reg, :kind)
         let cell = f"{self.const_label(lhs_id)}$cell"
-        self.emit_op(.AddressPage, a: "x16", b: f"{cell}@PAGE")
-        self.emit_op(.Add, a: "x16", b: "x16", c: f"{cell}@PAGEOFF")
+        self.push_wdata_addr(cell, dst: "x16", tmp: "x17")
         if self.rc_heap_kind(kind) {
             self.emit_load("x17", base: "x16", off: 8)
             self.emit_store(reg, base: "x16", off: 8)
@@ -21333,8 +21367,7 @@ type Codegen = shared struct {
         self.emit_pair(load: false, a: "fp", b: "lr", base: "sp", mode: .Pre(off: -16))
         self.emit_mov("fp", src: "sp")
         self.emit_label(reload)
-        self.emit_op(.AddressPage, a: "x16", b: f"{cell}@PAGE")
-        self.emit_op(.Add, a: "x16", b: "x16", c: f"{cell}@PAGEOFF")
+        self.push_wdata_addr(cell, dst: "x16", tmp: "x17")
         self.emit_load("x17", base: "x16")
         self.emit_op(.Compare, a: "x17", b: "#1")
         self.emit_jump_if(.Ne, target: init_lbl)
@@ -21350,8 +21383,7 @@ type Codegen = shared struct {
         self.emit_jump_zero("x17", target: cycle, nonzero: true)
         self.emit_op(.Move, a: "x17", b: "#2")
         self.emit_store("x17", base: "x16")
-        self.emit_op(.AddressPage, a: "x17", b: "_kod_task_now@PAGE")
-        self.emit_op(.Add, a: "x17", b: "x17", c: "_kod_task_now@PAGEOFF")
+        self.push_wdata_addr("_kod_task_now", dst: "x17", tmp: "x1")
         self.emit_load("x17", base: "x17")
         self.emit_store("x17", base: "x16", off: 8)
         // The initializer's reference becomes the cell's. Under a simulation
@@ -21359,8 +21391,7 @@ type Codegen = shared struct {
         self.emit_call("_kod_poll_hold")
         self.emit_call(init)
         self.emit_call("_kod_poll_unhold")
-        self.emit_op(.AddressPage, a: "x16", b: f"{cell}@PAGE")
-        self.emit_op(.Add, a: "x16", b: "x16", c: f"{cell}@PAGEOFF")
+        self.push_wdata_addr(cell, dst: "x16", tmp: "x17")
         self.emit_load("x1", base: "x16")
         self.emit_store("x0", base: "x16", off: 8)
         self.emit_op(.Move, a: "x17", b: "#1")
@@ -21390,7 +21421,8 @@ type Codegen = shared struct {
             self.println("\t.long 0")
             self.println(f"\t.quad {cell}")
         }
-        self.println("\t.data")
+        // Each thread has its own (docs/concurrency.md, "How it works").
+        self.println(f"\t.section {WDATA_SECTION}")
         self.println("\t.p2align 3")
         // Global, as the getter is: a generic instance or an inlined body that
         // assigns the variable is compiled into another module's object.
@@ -21635,8 +21667,7 @@ type Codegen = shared struct {
         }
         let is_map = self.rc_heap_kind(value_kind) and self.is_builtin_map(self.infer_kind(recv))
         if is_map {
-            self.emit_op(.AddressPage, a: "x16", b: "_kod_taken@PAGE")
-            self.emit_op(.Add, a: "x16", b: "x16", c: "_kod_taken@PAGEOFF")
+            self.push_wdata_addr("_kod_taken", dst: "x16", tmp: "x17")
             self.emit_store("xzr", base: "x16")
         }
         self.compile_store(dest_off: off, kind: value_kind, value_id: take_call)
@@ -21671,8 +21702,7 @@ type Codegen = shared struct {
         self.taken += [buf_off, at_off, value_off]
         let buf = self.pool.alloc_reg()
         let at = self.pool.alloc_reg()
-        self.emit_op(.AddressPage, a: "x16", b: "_kod_taken@PAGE")
-        self.emit_op(.Add, a: "x16", b: "x16", c: "_kod_taken@PAGEOFF")
+        self.push_wdata_addr("_kod_taken", dst: "x16", tmp: "x17")
         self.emit_load(buf, base: "x16")
         self.emit_load(at, base: "x16", off: 8)
         self.emit_str_raw(at_off, reg: at)
@@ -21765,8 +21795,7 @@ type Codegen = shared struct {
             if self.rc_heap_kind(elem) {
                 self.emit_indexed(load: false, reg: "xzr", base: buf, index: idx, scaled: true)
                 // Where it was, for hold_taken.
-                self.emit_op(.AddressPage, a: "x16", b: "_kod_taken@PAGE")
-                self.emit_op(.Add, a: "x16", b: "x16", c: "_kod_taken@PAGEOFF")
+                self.push_wdata_addr("_kod_taken", dst: "x16", tmp: "x17")
                 self.emit_store(buf, base: "x16")
                 self.emit_store(idx, base: "x16", off: 8)
                 // The array's reference, now the value's: in x0, as a call

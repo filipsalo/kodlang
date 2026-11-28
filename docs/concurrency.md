@@ -9,8 +9,8 @@ Status: step 1 is built: `spawn`,
 `for v in ch`, tasks waiting for I/O, cancellation, `select`, generators, the
 helpers, HTTP and TLS in tasks with a server, backtraces that say where a
 task was spawned, module variables initialized once across tasks, and
-preemption ([Tasks](tasks.md) describes what works); step 2
-is a proposal. It describes what Kod would add for doing several things at
+preemption ([Tasks](tasks.md) describes what works); step 2,
+workers on several cores, is being built. It describes what Kod would add for doing several things at
 once, in two steps, and what it promises now so that those
 steps stay possible. The building blocks are Go's (tasks, channels, `select`),
 used in a structured way (a task belongs to the function that starts it), on
@@ -49,8 +49,8 @@ memory:
   2026-11-23), as long as one core owns each object. An object many cores
   retain at once would move its count's cache line between them on every
   retain and release.
-- **The allocator's free lists are one global** (`rc_free_lists` in
-  `stdlib/rc.c`), and the stdlib keeps state in module variables
+- **The allocator's free lists were one global** (`rc_free_lists` in
+  `stdlib/rc.c`, now one per thread), and the stdlib keeps state in module variables
   (`posix._read_buf`, `time._ts`, `testing`'s counters).
 - **Arrays, `Map`s and plain structs are values** with copy-on-write: one can
   be handed to other code without being shared.
@@ -469,18 +469,136 @@ each read of a shared field retaining through an increment-if-not-zero, a
 cost on every such read. None is worth it yet, so Kod doesn't share memory
 between threads.
 
-For parallelism inside one process, later: a **worker** is a thread with its
-own heap, free lists and module variables, running its own tasks. Workers
-exchange values only through channels made for it, and only values that
-contain no `shared struct`, closure or interface (which could hold one): those
-are copied into the receiving worker's heap. Reference counts stay
-non-atomic, because no object is reachable from two threads; the copy is the
-price, paid only for what is sent. This is the model of Erlang processes and
-Dart isolates.
+Instead a **worker** is a thread with its own module variables, free lists
+and scheduler, running tasks of its own. What goes from one worker to
+another is copied: no object is ever reachable from two threads, so
+reference counts stay plain adds, and a program without `unsafe` still has
+no use-after-free. This is the model of Erlang processes and Dart isolates.
 
-Step 2 reuses step 1's channels and scheduler; what it adds is per-thread
-runtime state and the check of what may be sent. It is a sketch, to be
-designed when there is a program that needs it.
+### `spawn worker`
+
+<!-- no-check -->
+```kod
+func count_words(anon text: str) -> int64 { ... }
+
+func main() -> int64 {
+    let parts = split_in(must io.read_file("big.txt"), 8)
+    mut counting: [Task[int64]] = []
+    for part in parts {
+        counting += [spawn worker count_words(part)]
+    }
+    mut total = 0
+    for t in counting {
+        total += t.wait()
+    }
+    print(total)
+    return 0
+}
+```
+
+`spawn worker f(args)` is `spawn f(args)` run on another thread. The
+arguments are worked out where it is, as for `spawn`, then copied to a
+worker, which runs the call as one of its tasks; `wait()` gives a copy of
+what it returned. Everything else is as for any task: it belongs to the
+function that spawned it, which waits for it at its end and cancels it on an
+error exit; `spawn worker detached f(args)` runs until its call returns or
+the program ends; a panic in it is the spawning task's, with the worker's
+backtrace.
+
+The program has one worker per core (`KOD_WORKERS` sets how many), started
+when the first `spawn worker` runs, and the program's first thread is not
+one of them: it goes on running the tasks it has. A `spawn worker` gives the
+call to the worker running the fewest tasks. A worker's tasks interleave as
+the first thread's do, preempted every 10 ms.
+
+### What can be sent
+
+The function must be a named function, not a function value: a closure
+would carry what it captured. The arguments and the result must be of a
+type that can be copied without changing what the program means:
+
+- `int64`, `float64`, `bool`, `str`, `bytes`, and `none`;
+- arrays, `Map`s and `Set`s, tuples, plain structs, enums, optionals and
+  unions of such types;
+- `T or Error`, whose error is copied as the value it is.
+
+Not a `shared struct`, which is shared by reference, so that a copy would
+be a second struct where the program has one; not a function value or an
+interface (other than `Error`), which can hold one; not a `Task` or a
+`Channel`. Each of these is a compile error at the `spawn`, naming the type
+and the field or element that holds it.
+
+A copy keeps what was shared within the value: an array that holds one
+string twice holds one string twice after it. It is a cost paid only for
+what is sent, in proportion to its size, about the cost of building the
+value in the first place; a large input is better split, or read by the
+worker itself.
+
+### What a worker has of its own
+
+- **Module variables**: each worker starts with none worked out, and works
+  each out from its initializer when it first reads it. What the first
+  thread stored in a `mut` variable isn't seen by a worker, nor the other
+  way round. Constants are worked out the same way, and are the same
+  everywhere.
+- **Its tasks and their stacks**, its own `kqueue`, and its own
+  memory for new objects (the counted heap is one range of address space,
+  of which each worker takes pieces).
+- **What the process has once is shared**, as libc has it: open files and
+  their descriptors (a worker can serve a socket the first thread
+  accepted, sent as its `int64`), the working directory, environment
+  variables, and stdout and stderr, which are written whole by each `print`,
+  so lines from different workers don't mix within a line.
+
+### How it works
+
+Every piece of state that a thread needs a copy of, the cells of the module
+variables generated code reads and the C runtime's own (free lists, the
+innermost `catch`, the running task), is in one section, `__DATA,__kod_wdata`.
+The first thread uses the section where the program image has it. A
+worker uses a copy of the section as it was before `main` started, at an
+offset its thread-local slot holds: a read of a module variable adds that
+offset to the cell's address, found with `mrs` from `TPIDRRO_EL0` and one
+load, five instructions in all. On the first thread the offset is 0, so it
+needs no setting up. This was measured against keeping the offset in a
+reserved register (2026-11-28, cycles, best of 8): the slot costs 0% on the
+compiler, deflate and the map benchmark, and 0.3 ns a read in a loop that
+does nothing but read three module variables (127 → 157 ms for 10⁸
+iterations); a reserved x27 cost the compiler 0.7% and deflate 6%,
+since every function has one register fewer.
+Allocating and freeing, which need only the free lists of all this, find them
+through a slot of their own, which holds their address: four instructions
+more for each, which made the map benchmark 1.4% more instructions and the
+others under 1%, and the cycles of none move past the noise (±2%).
+
+A copy is made by the sending thread, into its own heap, by the same
+description of each object's references that freeing uses
+(docs/memory-layout.md), and then handed over: the sender keeps no
+reference to it, so the receiver owns all of it, and when it frees it the
+memory goes on the receiver's free lists. Strings, vtables and other objects
+outside the counted heap are never changed, so they are handed over as they
+are.
+
+Each worker's `kqueue` has a user event that other threads trigger to wake it
+when they have put something in its inbox: a call to run, a result, a
+cancellation. A result goes to the inbox of the thread that spawned the
+task, and wakes the task waiting for it there.
+
+The 10 ms ticker sets one flag every thread's loops check, as now; each
+thread gives way once per tick, and the ticker clears the flag when every
+thread running Kod has done so, or after 1 ms.
+
+Under a [simulation](simulation.md) there are no workers: `spawn worker`
+runs the call as a task of the simulated program, copying its arguments
+and result as a worker would, so that a seed replays the same run.
+
+### Limits
+
+- **Channels between workers** aren't in this step: a worker gets its
+  arguments and gives back a result. A channel whose values are copied
+  across threads is the next step, on the same inboxes.
+- **No sharing on purpose**: a large read-only table that every worker
+  needs is copied to each, or worked out by each from a module variable.
 
 ## What holds from now on
 
@@ -524,3 +642,17 @@ make it.
 
 Preemption comes after them: the loop checks, the polling page and its timer,
 the fault handler, and the check at function entry, measured before it goes in.
+
+Step 2 is built in this order, each measured against the one before:
+
+1. The per-thread section: module variables' cells, the shared copies of
+   constants and the C runtime's state in `__DATA,__kod_wdata`, reached
+   through the thread's offset; a snapshot refresh, so that the modules every
+   program links do so too. No workers yet, and no program slower.
+2. Workers: threads with their own heap pieces and schedulers, their inboxes,
+   and `spawn worker` with the check of what can be sent, the copy, results,
+   panics and cancellation.
+3. Preemption across threads, `spawn worker detached`, `fork` with workers
+   running, and `spawn worker` under a simulation.
+4. A program that needs it: one that uses every core, measured against the
+   same work on one.

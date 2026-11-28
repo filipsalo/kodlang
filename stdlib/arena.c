@@ -1,6 +1,8 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#include "kod_wdata.h"
+
 #define BLOCK_SIZE (4 * 1024 * 1024) /* 4 MB */
 
 typedef struct Block {
@@ -9,7 +11,7 @@ typedef struct Block {
     struct Block *next;
 } Block;
 
-static Block *current_block = NULL;
+KOD_WDATA static Block *current_block = NULL;
 
 static Block *new_block(int64_t min_size) {
     int64_t size = BLOCK_SIZE > min_size ? BLOCK_SIZE : min_size;
@@ -23,12 +25,12 @@ static Block *new_block(int64_t min_size) {
 void *arena_alloc(int64_t size) {
     /* Align to 8 bytes */
     size = (size + 7) & ~7;
-    if (current_block == NULL || current_block->current + size > current_block->end) {
+    if (W(current_block) == NULL || W(current_block)->current + size > W(current_block)->end) {
         Block *b = new_block(size);
-        b->next = current_block;
-        current_block = b;
+        b->next = W(current_block);
+        W(current_block) = b;
     }
-    void *ptr = current_block->current;
-    current_block->current += size;
+    void *ptr = W(current_block)->current;
+    W(current_block)->current += size;
     return ptr;
 }

@@ -9,6 +9,8 @@
 #include <stdlib.h>
 #include <unistd.h>
 
+#include "kod_wdata.h"
+
 /* Saved registers: x19..x28, fp, lr, sp, d8..d15; and the innermost catch. */
 #define KOD_TASK_CTX_WORDS 22
 
@@ -58,11 +60,11 @@ __attribute__((naked)) void kod_task_switch(int64_t from, int64_t to) {
         "stp d10, d11, [x0, #120]\n"
         "stp d12, d13, [x0, #136]\n"
         "stp d14, d15, [x0, #152]\n"
-        "adrp x9, _kod_catch_top@PAGE\n"
-        "ldr x10, [x9, _kod_catch_top@PAGEOFF]\n"
+        KOD_WADDR("x9", "x10", "_kod_catch_top")
+        "ldr x10, [x9]\n"
         "str x10, [x0, #168]\n"
         "ldr x10, [x1, #168]\n"
-        "str x10, [x9, _kod_catch_top@PAGEOFF]\n"
+        "str x10, [x9]\n"
         "ldp x19, x20, [x1, #0]\n"
         "ldp x21, x22, [x1, #16]\n"
         "ldp x23, x24, [x1, #32]\n"
@@ -121,7 +123,7 @@ void kod_task_hook(void) {
 
 /* The task about to run, by its stack (0 for the program's first). */
 void kod_task_set_now(int64_t stack) {
-    kod_task_now = stack;
+    W(kod_task_now) = stack;
 }
 
 /* Preemption (docs/tasks.md#preemption). Every 10 ms a ticker thread sets

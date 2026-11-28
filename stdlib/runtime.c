@@ -11,6 +11,22 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <pthread.h>
+
+#include "kod_wdata.h"
+
+// The key of each thread's offset to its copy of __DATA,__kod_wdata
+// (kod_wdata.h), made before anything reads one.
+uint64_t kod_wkey, kod_rkey;
+extern void *rc_free_lists[128];
+
+__attribute__((constructor)) static void kod_wdata_init(void) {
+    pthread_key_t key, rkey;
+    if (pthread_key_create(&key, NULL) != 0 || pthread_key_create(&rkey, NULL) != 0) abort();
+    kod_wkey = key;
+    kod_rkey = rkey;
+    pthread_setspecific(rkey, rc_free_lists);
+}
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -169,7 +185,7 @@ void kod_poll_slow(void) {
     kod_poll_by_store = store_budget <= 0;
     kod_poll_budget = (int64_t)1 << 62;
     kod_poll_store_budget = (int64_t)1 << 62;
-    if (kod_no_preempt || !kod_poll_hook) {
+    if (W(kod_no_preempt) || !kod_poll_hook) {
         kod_poll_budget = 1;
         kod_poll_store_budget = store_budget > 0 ? store_budget : 1;
         return;
@@ -384,12 +400,12 @@ void (*kod_backtrace_hook)(void) = 0;
 // initializer, it waits until that one is over, 1, and the getter looks again
 // (a caught panic in it sets the state back to 0); from that one it is a cycle,
 // 0, and the getter panics.
-int64_t kod_task_now = 0;
+KOD_WDATA int64_t kod_task_now = 0;
 void (*kod_var_wait_hook)(int64_t cell) = 0;
 void (*kod_var_wake_hook)(int64_t cell) = 0;
 
 int64_t kod_var_busy(int64_t *cell) {
-    if (!kod_var_wait_hook || cell[1] == kod_task_now) return 0;
+    if (!kod_var_wait_hook || cell[1] == W(kod_task_now)) return 0;
     while (cell[0] == 2 || cell[0] == 3) {
         cell[0] = 3;
         kod_var_wait_hook((int64_t)cell);
@@ -438,33 +454,33 @@ typedef struct KodCatch {
 
 // Where a map's op_index_take took a value from: its values' buffer and the
 // index (codegen.kod, hold_taken).
-int64_t kod_taken[2];
+KOD_WDATA int64_t kod_taken[2];
 
 // The innermost catch of the running task (tasks.c switches it with the rest).
-KodCatch *kod_catch_top = 0;
+KOD_WDATA KodCatch *kod_catch_top = 0;
 // While set, kod_eprint writes to kod_err_text: a backtrace is being kept.
-static int kod_err_keep = 0;
-static char *kod_err_text;
-static size_t kod_err_len, kod_err_cap;
+KOD_WDATA static int kod_err_keep = 0;
+KOD_WDATA static char *kod_err_text;
+KOD_WDATA static size_t kod_err_len, kod_err_cap;
 // A preempted task would print into it, so none is meanwhile (kod_poll_slow).
-int kod_no_preempt = 0;
+KOD_WDATA int kod_no_preempt = 0;
 // The next panic ends the program even under a catch (kod_panic_uncaught).
-static int kod_uncaught = 0;
+KOD_WDATA static int kod_uncaught = 0;
 // Set by stdlib/tasks.c: cancels the tasks of a TaskGroup? and waits for them.
 void (*kod_unwind_group_hook)(void *group) = 0;
 
 static void kod_err_write(const char *p, size_t n) {
-    if (!kod_err_keep) {
+    if (!W(kod_err_keep)) {
         fwrite(p, 1, n, stderr);
         return;
     }
-    if (kod_err_len + n > kod_err_cap) {
-        kod_err_cap = (kod_err_len + n) * 2;
-        kod_err_text = realloc(kod_err_text, kod_err_cap);
-        if (!kod_err_text) abort();
+    if (W(kod_err_len) + n > W(kod_err_cap)) {
+        W(kod_err_cap) = (W(kod_err_len) + n) * 2;
+        W(kod_err_text) = realloc(W(kod_err_text), W(kod_err_cap));
+        if (!W(kod_err_text)) abort();
     }
-    memcpy(kod_err_text + kod_err_len, p, n);
-    kod_err_len += n;
+    memcpy(W(kod_err_text) + W(kod_err_len), p, n);
+    W(kod_err_len) += n;
 }
 
 // The rows codegen emits for the functions whose frames hold references
@@ -500,7 +516,7 @@ static void kod_unwind_frame(uint64_t *fp, uint64_t pc) {
     uint32_t n = *w++;
     if (n == KOD_UNWIND_VAR) {
         // Its initializer is run again at the next use.
-        int64_t *cell = *(int64_t **)(w + 1);
+        int64_t *cell = (int64_t *)(*(char **)(w + 1) + kod_wbias());
         int64_t state = cell[0];
         if (state == 2 || state == 3) {
             cell[0] = 0;
@@ -550,14 +566,14 @@ static void kod_unwind_frame(uint64_t *fp, uint64_t pc) {
 // Goes back to `to`, giving up the frames from the one that called the
 // function whose frame is `fp`.
 __attribute__((noreturn)) static void kod_unwind(KodCatch *to, uint64_t *fp) {
-    kod_catch_top = to;
+    W(kod_catch_top) = to;
     for (;;) {
         uint64_t *up = (uint64_t *)fp[0];
         if (up == to->fp || up == 0) break;
         kod_unwind_frame(up, fp[1]);
         fp = up;
     }
-    kod_catch_top = to->prev;
+    W(kod_catch_top) = to->prev;
     _longjmp(to->back, 1);
 }
 
@@ -576,23 +592,23 @@ static void kod_stop_for_debugger(void) {
 // Prints the panic and ends the program, or under a catch goes back to it,
 // releasing `owned`, which may be what holds the message.
 __attribute__((noreturn)) static void kod_panic_text(const char *msg, size_t len, KodStr *owned, uint64_t *fp) {
-    KodCatch *to = kod_catch_top;
-    if (to && !kod_uncaught && !kod_err_keep) {
+    KodCatch *to = W(kod_catch_top);
+    if (to && !W(kod_uncaught) && !W(kod_err_keep)) {
         to->message = kod_str_from_bytes(msg, (int64_t)len);
         rc_release_c(owned);
-        kod_err_len = 0;
-        kod_no_preempt = 1;
-        kod_err_keep = 1;
+        W(kod_err_len) = 0;
+        W(kod_no_preempt) = 1;
+        W(kod_err_keep) = 1;
         kod_inspect_print_backtrace_from((int64_t)fp);
         if (kod_backtrace_hook) kod_backtrace_hook();
-        kod_err_keep = 0;
-        kod_no_preempt = 0;
-        to->backtrace = kod_str_from_bytes(kod_err_text, (int64_t)kod_err_len);
+        W(kod_err_keep) = 0;
+        W(kod_no_preempt) = 0;
+        to->backtrace = kod_str_from_bytes(W(kod_err_text), (int64_t)W(kod_err_len));
         kod_unwind(to, fp);
     }
-    kod_err_keep = 0;
+    W(kod_err_keep) = 0;
     // No other task runs while it is printed.
-    kod_no_preempt = 1;
+    W(kod_no_preempt) = 1;
     // Stdout is flushed first, so what the program printed comes out before
     // the message when both end up in one pipe or log.
     fflush(stdout);
@@ -617,14 +633,14 @@ void kod_panic_owned(KodStr *msg) {
 
 // As kod_panic, but no catch takes it.
 void kod_panic_uncaught(KodStr *msg) {
-    kod_uncaught = 1;
+    W(kod_uncaught) = 1;
     kod_panic_text(msg->buf, (size_t)msg->len, 0, __builtin_frame_address(0));
 }
 
 // A panic that happened before goes on, to the catch `target` (its kod_catch_here)
 // or to the innermost when that is 0.
 void kod_panic_again(KodStr *msg, KodStr *backtrace, int64_t target) {
-    KodCatch *to = target ? (KodCatch *)target : kod_catch_top;
+    KodCatch *to = target ? (KodCatch *)target : W(kod_catch_top);
     if (!to) {
         fflush(stdout);
         fwrite("panic: ", 1, 7, stderr);
@@ -639,11 +655,11 @@ void kod_panic_again(KodStr *msg, KodStr *backtrace, int64_t target) {
     kod_unwind(to, __builtin_frame_address(0));
 }
 
-static KodStr *kod_caught[2];
+KOD_WDATA static KodStr *kod_caught[2];
 
 // A child made by fork isn't under its parent's catches.
 static void kod_catch_forked(void) {
-    kod_catch_top = 0;
+    W(kod_catch_top) = 0;
 }
 
 // Calls the Kod function at `fn` (unsafe.c_function): 0 when it came back, 1
@@ -655,23 +671,23 @@ __attribute__((noinline)) int64_t kod_catch(int64_t fn) {
         pthread_atfork(NULL, NULL, kod_catch_forked);
     }
     KodCatch c;
-    c.prev = kod_catch_top;
+    c.prev = W(kod_catch_top);
     c.fp = __builtin_frame_address(0);
     c.message = c.backtrace = 0;
     if (_setjmp(c.back) == 0) {
-        kod_catch_top = &c;
+        W(kod_catch_top) = &c;
         ((void (*)(void))fn)();
-        kod_catch_top = c.prev;
+        W(kod_catch_top) = c.prev;
         return 0;
     }
-    kod_caught[0] = c.message;
-    kod_caught[1] = c.backtrace;
+    W(kod_caught)[0] = c.message;
+    W(kod_caught)[1] = c.backtrace;
     return 1;
 }
 
 static KodStr *kod_caught_take(int i) {
-    KodStr *s = kod_caught[i];
-    kod_caught[i] = 0;
+    KodStr *s = W(kod_caught)[i];
+    W(kod_caught)[i] = 0;
     return s ? s : kod_empty_str();
 }
 
@@ -679,10 +695,10 @@ KodStr *kod_caught_message(void) { return kod_caught_take(0); }
 KodStr *kod_caught_backtrace(void) { return kod_caught_take(1); }
 
 // The frame of the innermost catch, or 0.
-int64_t kod_catch_fp(void) { return kod_catch_top ? (int64_t)kod_catch_top->fp : 0; }
+int64_t kod_catch_fp(void) { return W(kod_catch_top) ? (int64_t)W(kod_catch_top)->fp : 0; }
 
 // The innermost catch, 0 when there is none.
-int64_t kod_catch_here(void) { return (int64_t)kod_catch_top; }
+int64_t kod_catch_here(void) { return (int64_t)W(kod_catch_top); }
 
 // Backtrace generation lives in kod (stdlib/kod/inspect.kod) — the
 // C runtime keeps just the primitives the kod walker needs (raw
@@ -1219,14 +1235,14 @@ int64_t (*kod_wait_hook)(int64_t ident, int64_t filter, int64_t data) = 0;
 
 // After kod_wait_event gave 1 for a write: how many bytes the descriptor has
 // room for, so that a write of no more doesn't wait; 0 when that isn't known.
-int64_t kod_room = 0;
+KOD_WDATA int64_t kod_room = 0;
 int64_t kod_wait_room(void) {
-    return kod_room;
+    return W(kod_room);
 }
 
 // What kod_wait_room answers, for the task that goes on (stdlib/tasks.kod).
 void kod_task_set_room(int64_t room) {
-    kod_room = room;
+    W(kod_room) = room;
 }
 
 /* Told of a descriptor about to be closed, so that no task waits for it for

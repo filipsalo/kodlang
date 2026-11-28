@@ -18,7 +18,11 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdatomic.h>
+#include <pthread.h>
 #include <sys/mman.h>
+
+#include "kod_wdata.h"
 
 #define RC_BASE 0x300000000000ULL
 #define RC_SIZE (1ULL << 36)
@@ -30,8 +34,13 @@ typedef struct { uint32_t count; uint32_t info; } RcHdr;
 #define RC_WEAK_BIT 0x80u
 __attribute__((preserve_most, noinline)) static void rc_weak_clear(void *p);
 
-static char *rc_cur, *rc_end;
-__attribute__((used)) void *rc_free_lists[128];
+/* The counted heap is reserved once; each thread takes pieces of it, from
+ * rc_top on, and carves its objects out of its piece, rc_cur to rc_end. */
+static char *_Atomic rc_top;
+static _Atomic int64_t rc_wasted;
+#define RC_PIECE (4 << 20)
+KOD_WDATA static char *rc_cur, *rc_end;
+KOD_WDATA __attribute__((used)) void *rc_free_lists[128];
 #ifdef RC_POISON
 static int64_t rc_poisoned;
 #endif
@@ -52,34 +61,49 @@ static void rc_report(void) {
     if (getenv("KOD_RC_STATS")) {
         fprintf(stderr, "rc: allocs %lld frees %lld live %lld peak %lld bytes, heap used %lld\n",
                 (long long)rc_n_alloc, (long long)rc_n_free, (long long)rc_live, (long long)rc_peak,
-                (long long)(rc_cur - (char *)RC_BASE));
+                (long long)(rc_top - (char *)RC_BASE));
     }
 }
 #endif
 
 /* Takes a block the free lists don't have from the reserved range, whose memory
  * the OS gives zeroed. */
-__attribute__((noinline)) static void *rc_alloc_fresh(int cls, int64_t mask) {
-    if (!rc_cur) {
-        void *m = mmap((void *)RC_BASE, RC_SIZE, PROT_READ | PROT_WRITE,
-                       MAP_ANON | MAP_PRIVATE | MAP_FIXED | MAP_NORESERVE, -1, 0);
-        if (m != (void *)RC_BASE) {
-            fprintf(stderr, "rc: can't reserve the counted heap\n");
-            abort();
-        }
-        rc_cur = (char *)RC_BASE;
-        rc_end = rc_cur + RC_SIZE;
-#ifdef RC_STATS
-        atexit(rc_report);
-#endif
-    }
-    int64_t bytes = rc_class_size(cls);
-    if (rc_cur + bytes > rc_end) {
-        fprintf(stderr, "rc: the counted heap is full\n");
+static void rc_reserve_once(void) {
+    void *m = mmap((void *)RC_BASE, RC_SIZE, PROT_READ | PROT_WRITE,
+                   MAP_ANON | MAP_PRIVATE | MAP_FIXED | MAP_NORESERVE, -1, 0);
+    if (m != (void *)RC_BASE) {
+        fprintf(stderr, "rc: can't reserve the counted heap\n");
         abort();
     }
-    RcHdr *h = (RcHdr *)rc_cur;
-    rc_cur += bytes;
+    /* Offset 0 is never on a pending list (rc_free_object): a dummy. */
+    rc_top = (char *)RC_BASE + 16;
+#ifdef RC_STATS
+    atexit(rc_report);
+#endif
+}
+
+__attribute__((noinline)) static void rc_reserve(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, rc_reserve_once);
+}
+
+__attribute__((noinline)) static void *rc_alloc_fresh(int cls, int64_t mask) {
+    int64_t bytes = rc_class_size(cls);
+    char **cur = &W(rc_cur), **end = &W(rc_end);
+    if (*cur + bytes > *end) {
+        rc_reserve();
+        int64_t piece = bytes > RC_PIECE ? bytes : RC_PIECE;
+        char *at = atomic_fetch_add(&rc_top, piece);
+        if (at + piece > (char *)RC_BASE + RC_SIZE) {
+            fprintf(stderr, "rc: the counted heap is full\n");
+            abort();
+        }
+        if (*cur) atomic_fetch_add(&rc_wasted, *end - *cur);
+        *cur = at;
+        *end = at + piece;
+    }
+    RcHdr *h = (RcHdr *)*cur;
+    *cur += bytes;
     h->count = 1;
     h->info = (uint32_t)cls | ((uint32_t)mask << 8);
     return h + 1;
@@ -100,7 +124,8 @@ void *rc_alloc_raw(int64_t size, int64_t mask) {
     rc_live += rc_class_size(cls);
     if (rc_live > rc_peak) rc_peak = rc_live;
 #endif
-    RcHdr *h = (RcHdr *)rc_free_lists[cls];
+    void **lists = kod_rc_lists();
+    RcHdr *h = (RcHdr *)lists[cls];
     if (!h) {
         void *p = rc_alloc_fresh(cls, mask);
 #ifdef RC_POISON
@@ -108,7 +133,7 @@ void *rc_alloc_raw(int64_t size, int64_t mask) {
 #endif
         return p;
     }
-    rc_free_lists[cls] = *(void **)(h + 1);
+    lists[cls] = *(void **)(h + 1);
     h->count = 1;
     h->info = (uint32_t)cls | ((uint32_t)mask << 8);
     return h + 1;
@@ -138,27 +163,28 @@ void *rc_alloc_big(int64_t size, const int64_t *desc) {
 }
 
 /* Puts a block that nothing refers to on its free list. */
-static inline void rc_give_back(RcHdr *h) {
+static inline void rc_give_back(void **lists, RcHdr *h) {
     int cls = (int)(h->info & RC_CLASS_MASK);
 #ifdef RC_STATS
     rc_n_free++;
     rc_live -= rc_class_size(cls);
 #endif
 #ifdef RC_POISON
+    (void)lists;
     /* Never reused, and any later read sees rubbish. */
     h->count = 0;
     memset(h + 1, 0xDD, (size_t)rc_class_size(cls) - 8);
     rc_poisoned += rc_class_size(cls);
 #else
-    *(void **)(h + 1) = rc_free_lists[cls];
-    rc_free_lists[cls] = h;
+    *(void **)(h + 1) = lists[cls];
+    lists[cls] = h;
 #endif
 }
 
 /* Drops one reference to c, from an object being freed: when it was the last, c is
  * freed at once if it has no references inside and none weak to it, else it is put
  * before `pending`. The list's new start. */
-static inline RcHdr *rc_drop(void *c, RcHdr *pending) {
+static inline RcHdr *rc_drop(void **lists, void *c, RcHdr *pending) {
     if (!rc_is_counted(c)) return pending;
     RcHdr *h = (RcHdr *)c - 1;
     uint32_t left = h->count - 1;
@@ -167,7 +193,7 @@ static inline RcHdr *rc_drop(void *c, RcHdr *pending) {
         return pending;
     }
     if (h->info >> 7 == 0) {
-        rc_give_back(h);
+        rc_give_back(lists, h);
         return pending;
     }
     h->count = pending ? (uint32_t)(((char *)pending - (char *)RC_BASE) >> 4) : 0;
@@ -179,6 +205,7 @@ static inline RcHdr *rc_drop(void *c, RcHdr *pending) {
  * through the count word, as an offset (0 ends it: the first header in the
  * heap is never on the list twice, and offset 0 is reserved by a dummy). */
 __attribute__((preserve_most)) void rc_free_object(void *p) {
+    void **lists = kod_rc_lists();
     RcHdr *pending = (RcHdr *)p - 1;
     pending->count = 0;
     while (pending) {
@@ -192,21 +219,21 @@ __attribute__((preserve_most)) void rc_free_object(void *p) {
             void **buf = (void **)slots[0];
             if ((mask & (1u << 21)) && buf) {
                 int64_t n = (int64_t)slots[1];
-                for (int64_t i = 0; i < n; i++) pending = rc_drop(buf[i], pending);
+                for (int64_t i = 0; i < n; i++) pending = rc_drop(lists, buf[i], pending);
             }
-            pending = rc_drop(buf, pending);
+            pending = rc_drop(lists, buf, pending);
         } else if (mask & RC_BIG_BIT) {
             const int64_t *desc =
                 *(const int64_t **)((char *)h + rc_class_size((int)(h->info & RC_CLASS_MASK)) - 8);
             for (int64_t w = 0; w < desc[0]; w++) {
                 for (uint64_t bits = (uint64_t)desc[w + 1]; bits; bits &= bits - 1) {
-                    pending = rc_drop(slots[w * 64 + __builtin_ctzll(bits)], pending);
+                    pending = rc_drop(lists, slots[w * 64 + __builtin_ctzll(bits)], pending);
                 }
             }
         } else {
-            for (; mask; mask &= mask - 1) pending = rc_drop(slots[__builtin_ctz(mask)], pending);
+            for (; mask; mask &= mask - 1) pending = rc_drop(lists, slots[__builtin_ctz(mask)], pending);
         }
-        rc_give_back(h);
+        rc_give_back(lists, h);
     }
 }
 
@@ -379,8 +406,10 @@ __attribute__((naked)) void rc_release_stub(void) {
         "stp x0, x1, [sp, #-16]!\n"
         "lsr w0, w16, #7\n"
         "cbnz w0, 2f\n"
-        "adrp x0, _rc_free_lists@PAGE\n"
-        "add x0, x0, _rc_free_lists@PAGEOFF\n"
+        "adrp x0, _kod_rkey@PAGE\n"
+        "ldr x0, [x0, _kod_rkey@PAGEOFF]\n"
+        "mrs x1, TPIDRRO_EL0\n"
+        "ldr x0, [x1, x0, lsl #3]\n"
         "ldr x1, [x0, x16, lsl #3]\n"
         "str x1, [x17]\n"
         "sub x17, x17, #8\n"
@@ -401,31 +430,36 @@ __attribute__((naked)) void rc_release_stub(void) {
  * from its address and marked by RC_WEAK_BIT in its header; the table holds a
  * reference to the box. Freeing the struct empties the box and drops the
  * table's reference, so the box lives on, empty, while weak fields hold it. */
-static void **rc_weak_keys, **rc_weak_boxes;
-static int64_t rc_weak_cap, rc_weak_used;
+typedef struct {
+    void **keys, **boxes;
+    int64_t cap, used;
+} RcWeak;
+KOD_WDATA static RcWeak rc_weak;
 
 static int64_t rc_weak_slot(void *key) {
+    RcWeak *t = &W(rc_weak);
     uint64_t h = ((uint64_t)key >> 4) * 0x9E3779B97F4A7C15ULL;
-    int64_t i = (int64_t)(h & (uint64_t)(rc_weak_cap - 1));
-    while (rc_weak_keys[i] && rc_weak_keys[i] != key) i = (i + 1) & (rc_weak_cap - 1);
+    int64_t i = (int64_t)(h & (uint64_t)(t->cap - 1));
+    while (t->keys[i] && t->keys[i] != key) i = (i + 1) & (t->cap - 1);
     return i;
 }
 
 static void rc_weak_grow(void) {
-    void **keys = rc_weak_keys, **boxes = rc_weak_boxes;
-    int64_t cap = rc_weak_cap;
-    rc_weak_cap = cap ? cap * 2 : 64;
-    rc_weak_keys = calloc((size_t)rc_weak_cap, sizeof(void *));
-    rc_weak_boxes = calloc((size_t)rc_weak_cap, sizeof(void *));
-    if (!rc_weak_keys || !rc_weak_boxes) {
+    RcWeak *t = &W(rc_weak);
+    void **keys = t->keys, **boxes = t->boxes;
+    int64_t cap = t->cap;
+    t->cap = cap ? cap * 2 : 64;
+    t->keys = calloc((size_t)t->cap, sizeof(void *));
+    t->boxes = calloc((size_t)t->cap, sizeof(void *));
+    if (!t->keys || !t->boxes) {
         fprintf(stderr, "rc: out of memory for weak references\n");
         abort();
     }
     for (int64_t i = 0; i < cap; i++) {
         if (keys[i]) {
             int64_t j = rc_weak_slot(keys[i]);
-            rc_weak_keys[j] = keys[i];
-            rc_weak_boxes[j] = boxes[i];
+            t->keys[j] = keys[i];
+            t->boxes[j] = boxes[i];
         }
     }
     free(keys);
@@ -435,20 +469,21 @@ static void rc_weak_grow(void) {
 /* `p` is being freed: empty its box and take it out of the table, moving the
  * entries after it back so no probe stops early. */
 __attribute__((preserve_most, noinline)) static void rc_weak_clear(void *p) {
+    RcWeak *t = &W(rc_weak);
     int64_t i = rc_weak_slot(p);
-    if (rc_weak_keys[i] != p) return;
-    void *box = rc_weak_boxes[i];
+    if (t->keys[i] != p) return;
+    void *box = t->boxes[i];
     *(void **)box = NULL;
-    rc_weak_keys[i] = NULL;
-    rc_weak_boxes[i] = NULL;
-    rc_weak_used--;
-    for (int64_t j = (i + 1) & (rc_weak_cap - 1); rc_weak_keys[j]; j = (j + 1) & (rc_weak_cap - 1)) {
-        void *k = rc_weak_keys[j], *b = rc_weak_boxes[j];
-        rc_weak_keys[j] = NULL;
-        rc_weak_boxes[j] = NULL;
+    t->keys[i] = NULL;
+    t->boxes[i] = NULL;
+    t->used--;
+    for (int64_t j = (i + 1) & (t->cap - 1); t->keys[j]; j = (j + 1) & (t->cap - 1)) {
+        void *k = t->keys[j], *b = t->boxes[j];
+        t->keys[j] = NULL;
+        t->boxes[j] = NULL;
         int64_t to = rc_weak_slot(k);
-        rc_weak_keys[to] = k;
-        rc_weak_boxes[to] = b;
+        t->keys[to] = k;
+        t->boxes[to] = b;
     }
     rc_release_c(box);
 }
@@ -456,6 +491,7 @@ __attribute__((preserve_most, noinline)) static void rc_weak_clear(void *p) {
 /* What a weak field stores for the `S?` value `opt` (none, or a Some cell
  * holding the struct): the struct's weak box, counted for the caller, or none. */
 void *kod_weak_box(void *opt) {
+    RcWeak *t = &W(rc_weak);
     if (!opt) return NULL;
     void *target = *(void **)opt;
     if (!rc_is_counted(target)) {
@@ -466,17 +502,17 @@ void *kod_weak_box(void *opt) {
     }
     RcHdr *th = (RcHdr *)target - 1;
     if (th->info & RC_WEAK_BIT) {
-        void *box = rc_weak_boxes[rc_weak_slot(target)];
+        void *box = t->boxes[rc_weak_slot(target)];
         rc_retain_c(box);
         return box;
     }
-    if ((rc_weak_used + 1) * 3 > rc_weak_cap * 2) rc_weak_grow();
+    if ((t->used + 1) * 3 > t->cap * 2) rc_weak_grow();
     void **box = rc_alloc(8, 0);
     *box = target;
     int64_t i = rc_weak_slot(target);
-    rc_weak_keys[i] = target;
-    rc_weak_boxes[i] = box;
-    rc_weak_used++;
+    t->keys[i] = target;
+    t->boxes[i] = box;
+    t->used++;
     th->info |= RC_WEAK_BIT;
     /* One reference for the table, one for the caller. */
     rc_retain_c(box);
@@ -497,12 +533,13 @@ void *kod_weak_get(void *box) {
 
 /* Bytes in use: what the heap took from the OS, less what the free lists hold. */
 int64_t rc_live_bytes(void) {
-    int64_t bytes = rc_cur ? rc_cur - (char *)RC_BASE : 0;
+    char *top = rc_top;
+    int64_t bytes = top ? top - (char *)RC_BASE - 16 - rc_wasted - (W(rc_end) - W(rc_cur)) : 0;
 #ifdef RC_POISON
     bytes -= rc_poisoned;
 #endif
     for (int cls = 0; cls < 128; cls++) {
-        for (RcHdr *h = (RcHdr *)rc_free_lists[cls]; h; h = *(RcHdr **)(h + 1)) {
+        for (RcHdr *h = (RcHdr *)kod_rc_lists()[cls]; h; h = *(RcHdr **)(h + 1)) {
             bytes -= rc_class_size(cls);
         }
     }
