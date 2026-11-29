@@ -41,6 +41,7 @@ import "libc"
 import "posix"
 import "process"
 import "sort"
+import "tasks"
 import "tasks" { Task }
 import "unsafe"
 
@@ -982,13 +983,18 @@ func eprint_error(anon line: str) -> none {
 func run_check(anon argv: [str]) -> int64 {
     let r: process.ProcessResult = process.run(argv)
     if r.status != 0 {
-        show_errors(r.stderr)
+        report_failed(argv, r)
     }
+    return r.status
+}
+
+// What `argv`, which failed, said, or that it said nothing.
+func report_failed(anon argv: [str], anon r: process.ProcessResult) -> none {
+    show_errors(r.stderr)
     if r.status == -1 {
         // It never ran, or was killed: it has said nothing.
         kod_eprint(f"kod: {argv[0]} could not be run (not found, killed, or its argument list too long)")
     }
-    return r.status
 }
 
 // What names a module's object in `build/cache/` (docs/cli.md, step 3): the
@@ -1150,6 +1156,8 @@ func build_program(entries: [str], app: str, exe_name: str, emit_main_cmd: str, 
     let keys = object_keys(sh_kodc, :stage0)
     let cache_dir = "build/cache"
     mut user_objs: [str] = []
+    mut compiles: [[str]] = []
+    mut compiled_keys: [str] = []
     for m in user_modules {
         let obj: str = build.obj_path(root: obj_root, source: m)
         user_objs += [obj]
@@ -1163,14 +1171,25 @@ func build_program(entries: [str], app: str, exe_name: str, emit_main_cmd: str, 
             }
             continue
         }
-        let rc: int64 = run_check([sh_kodc, "_compile", m, obj] + user_modules)
-        if rc != 0 {
+        compiles += [[sh_kodc, "_compile", m, obj] + user_modules]
+        compiled_keys += [key]
+    }
+    // The others, as many at a time as there are cores; the errors of the
+    // first that failed, in import order.
+    let results = tasks.map_concurrently(compiles, process.run, limit: tasks.cores())
+    for k, r in results {
+        if r.status != 0 {
+            report_failed(compiles[k], r)
             return ""
         }
+    }
+    for k, argv in compiles {
         // Written beside it and renamed, so a build running alongside sees all of it or none.
+        let key = compiled_keys[k]
         if len(key) > 0 {
+            let cached = f"{cache_dir}/{key}.o"
             let tmp = f"{cached}.{app}.tmp"
-            if process.run(["mkdir", "-p", cache_dir]).status == 0 and copy_file(obj, to: tmp) {
+            if process.run(["mkdir", "-p", cache_dir]).status == 0 and copy_file(argv[3], to: tmp) {
                 process.run(["mv", "-f", tmp, cached])
             }
         }
