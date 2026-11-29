@@ -1014,18 +1014,52 @@ type ObjectKeys = shared struct {
             return known
         }
         let out = build.PathList()
-        let module: ast.Module = build.parse_file(path).parse_module()
-        add_runner_for(module, modules: out)
-        for d in module.decls {
-            if d is .Import(module_name, _local_name, _items) and len(module_name) > 0 {
-                let file = build.resolve_import(target_path: path, :module_name).file
-                if not is_stage0(file, stage0: self.stage0) and not arrays.contains(out.paths, file) {
-                    out.paths += [file]
-                }
+        let facts = self.imports(path)
+        if len(facts) > 0 and facts[0] == "tests" {
+            out.paths += ["stdlib/testing.kod"]
+        }
+        for module_name in facts[1..len(facts)] {
+            let file = build.resolve_import(target_path: path, :module_name)
+            if not is_stage0(file.file, stage0: self.stage0) and not arrays.contains(out.paths, file.file) {
+                out.paths += [file.file]
             }
         }
         self.loads.set(path, out.paths)
         return out.paths
+    }
+
+    // What the walk reads from the module at `path`: "tests" or "" for whether
+    // it has tests, then the name of each module it imports, in order. From
+    // `build/cache/<sha256 of its text>.imports` when a build parsed that text
+    // before; a parser change relinks sh_kodc, which empties the cache.
+    func imports(self, anon path: str) -> [str] {
+        let kept = keeps(path) and io.is_file(path)
+        mut cached = ""
+        if kept {
+            cached = f"{C_CACHE}/{self.hash(path)}.imports"
+            if io.read_file(cached) is str(text) and text.ends_with("\n") {
+                let lines = text.split("\n")
+                return lines[0..len(lines) - 1]
+            }
+        }
+        let module: ast.Module = build.parse_file(path).parse_module()
+        mut facts: [str] = [""]
+        if build.module_has_tests(module) {
+            facts = ["tests"]
+        }
+        for d in module.decls {
+            if d is .Import(module_name, _local_name, _items) and len(module_name) > 0 {
+                facts += [module_name]
+            }
+        }
+        // Written beside it and renamed, so a build running alongside reads all of it or none.
+        if kept {
+            let tmp = f"{cached}.{libc.getpid()}.tmp"
+            if io.write_file(tmp, "\n".join(facts) + "\n") == 0 and posix.rename(tmp, cached) is Err(_) {
+                let _ = posix.remove(tmp)
+            }
+        }
+        return facts
     }
 
     // `path`'s key, or "" for none: a module outside the project (an absolute
