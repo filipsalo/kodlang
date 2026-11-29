@@ -11,13 +11,12 @@ icon: lucide/braces
 ```kod
 import "json"
 
-func main() -> int64 or Error {
+func main() -> none or Error {
     let v = try json.parse("{\"name\": \"kod\", \"tags\": [1, 2.5, \"\\u00e9\"]}")
     let name = v.get("name").as_str()
     print(name? or "?")                       // kod
     print(v.emit())                           // {"name":"kod","tags":[1,2.5,"é"]}
     print(v.emit_pretty())
-    return 0
 }
 ```
 

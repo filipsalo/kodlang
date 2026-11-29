@@ -12,11 +12,10 @@ response from a `BufReader`, work on their own too.
 ```kod
 import "net/http" { get }
 
-func main() -> int64 or Error {
+func main() -> none or Error {
     let r = try get("https://example.com/")
     print(f"{r.status} {r.reason}")
     print(r.text())
-    return 0
 }
 ```
 
@@ -111,12 +110,11 @@ and the TLS handshake each time:
 ```kod
 import "net/http" { Client }
 
-func main() -> int64 or Error {
+func main() -> none or Error {
     let client = Client()
     let a = try client.get("https://api.example.com/users/1")
     let b = try client.get("https://api.example.com/users/2")   // same connection
     client.close()
-    return 0
 }
 ```
 

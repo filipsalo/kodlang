@@ -12,13 +12,12 @@ it slow, and so no backreferences or lookaround, which need backtracking.
 ```kod
 import "regex"
 
-func main() -> int64 or Error {
+func main() -> none or Error {
     let date = try regex.compile(r"(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})")
-    let Some(m) = date.find("due 2026-11-27, paid later") else { return 1 }
+    let Some(m) = date.find("due 2026-11-27, paid later") else { return }
     print(m.text())                     // 2026-11-27
     print(m.named("month")? or "")      // 11
     print(date.replace_all("2026-11-27", with: "$day/$month/$year"))   // 27/11/2026
-    return 0
 }
 ```
 

@@ -342,9 +342,17 @@ func main(argv: [str]) -> int64 {
 }
 ```
 
-`main` can also return `int64 or Error`, directly or through an alias. A
-returned value is the exit status, and an error that reaches the end of
-`main` prints `panic: <message>` and exits with status 1.
+`main` returns one of three types, written directly or through an alias:
+
+| Return type | Exit status |
+|---|---|
+| `int64` | the value returned |
+| `none` (or no return type) | 0 |
+| `none or Error` | 0; an error that reaches the end of `main` prints `panic: <message>` and exits with 1 |
+
+`none or Error` is the one for a program that can fail: it can `throw`, and
+`try` passes a callee's error on to it. Any other return type is an error at
+`main`, as is a parameter other than one `[str]`.
 
 ## Methods
 

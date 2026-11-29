@@ -18,11 +18,10 @@ func count_bytes(anon r: Reader) -> int64 or Error {
     return len(data)
 }
 
-func main() -> int64 or Error {
+func main() -> none or Error {
     let f = try open_read("data.bin")
     print_int(try count_bytes(f))
     try f.close()
-    return 0
 }
 ```
 
@@ -342,13 +341,12 @@ A peer that can't speak TLS 1.3 (one that has only TLS 1.2, say) is refused.
 import "net/tls" { connect }
 import "stream" { BufReader }
 
-func main() -> int64 or Error {
+func main() -> none or Error {
     let conn = try connect("example.com", port: 443)
     try conn.write_str("GET / HTTP/1.0\r\nHost: example.com\r\n\r\n")
     let br = BufReader(inner: conn)
     print((try br.read_line())? or "")
     try conn.close()
-    return 0
 }
 ```
 

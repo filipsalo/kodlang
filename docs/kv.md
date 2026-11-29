@@ -11,7 +11,7 @@ so that it survives the program, and a crash or a power cut: once `put` or
 ```kod
 import "kv"
 
-func main() -> int64 or Error {
+func main() -> none or Error {
     let db = try kv.open("settings")
     try db.put("colour", kod_str_to_bytes("blue"))
     if db.get("colour") is bytes(value) {
@@ -19,7 +19,6 @@ func main() -> int64 or Error {
     }
     try db.remove("colour")
     try db.close()
-    return 0
 }
 ```
 
