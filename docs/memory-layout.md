@@ -19,6 +19,14 @@ passed by value in registers.
 | `bool`  | 1     | 0 (false) or 1 (true)                                  |
 | `none`  | 8     | Always 0 (null sentinel)                               |
 
+A string the program builds keeps its bytes in the same block as `{ buf,
+len }`, right after it. `s += t`, where `s` is a variable, a field or an
+element, appends in place when nothing else refers to the string and its
+block has room; else it makes a string with room for about as much again, so
+that a string built by appending to it costs time in proportion to its
+length, as a `StrBuilder` does. A string another variable refers to is
+copied first, as an array is, so that one doesn't change.
+
 ## Struct values
 
 Struct variables are **reference types**: the variable holds an 8-byte pointer

@@ -21617,6 +21617,14 @@ type Codegen = shared struct {
             self.compile_append(target, :rhs_id)
             return
         }
+        let target_kind = self.infer_kind(target)
+        let rhs_kind = self.infer_kind(rhs_id)
+        let strs = (target_kind is .KStr and rhs_kind is .KStr) or (target_kind is .KBytes and rhs_kind is .KBytes)
+        // Not when the value may change the string, which is read first.
+        if strs and self.appends_at_place(target) and not self.disturbed(target, [rhs_id]) {
+            self.compile_str_append(target, :rhs_id)
+            return
+        }
         // Anything else, such as `m[k] += [x]` on a Map, is `m[k] = m[k] + [x]`:
         // for an array a new one, which the store puts back.
         let span = self.p.expr_spans[target]
@@ -21709,6 +21717,24 @@ type Codegen = shared struct {
             self.emit_op(.Move, a: "x2", b: f"#{self.elem_width(kind)}")
             self.emit_call("_kod_arr_concat_at")
         }
+    }
+
+    // `target += rhs` on a string (or bytes) kept at a place, as
+    // compile_append: the value first, then the place, where the runtime
+    // appends in place when the string is the place's alone.
+    func compile_str_append(self, anon target: int64, rhs_id: int64) -> none {
+        if not (self.p.exprs[target] is .Ident(_name)) and not self.array_changeable(target) {
+            self.compile_discard(rhs_id)
+            return
+        }
+        let parked = self.park_value(self.compile_expr(rhs_id))
+        let place = self.array_place(target)
+        let value = self.unpark_value(parked)
+        self.emit_mov("x1", src: value)
+        self.pool.free_reg(value)
+        self.emit_mov("x0", src: place)
+        self.pool.free_reg(place)
+        self.emit_call("_kod_str_append_at")
     }
 
     // `lhs -= rhs` desugars to `lhs = lhs - rhs`. Same shape as

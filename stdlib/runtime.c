@@ -824,6 +824,37 @@ KodStr *kod_str_concat(KodStr *a, KodStr *b) {
     return out;
 }
 
+// `s += t` on the string at `*place` (codegen.kod, compile_str_append): in
+// place when the place holds the only reference to a string whose bytes are
+// in its own block and the block has room for `t` and the NUL; else into a
+// new string with room for as much again, so that n bytes appended one piece
+// at a time cost O(n). `t` may be the string itself.
+void kod_str_append_at(KodStr **place, KodStr *b) {
+    KodStr *a = *place;
+    if (b->len == 0) return;
+    if (b->len > INT64_MAX / 4 - a->len) {
+        kod_panic(kod_str_from_cstr("string is too large"));
+    }
+    int64_t len = a->len + b->len;
+    if (((uint64_t)a >> 36) == 0x300 && ((uint32_t *)a)[-2] == 1 && a->buf == (char *)(a + 1)) {
+        uint32_t cls = ((uint32_t *)a)[-1] & 0x7fu;
+        int64_t block = cls < 64 ? (int64_t)(cls + 1) * 16 : (int64_t)2048 << (cls - 64);
+        if (len < block - 8 - (int64_t)sizeof(KodStr)) {
+            kod_copy(a->buf + a->len, b->buf, b->len);
+            a->len = len;
+            a->buf[len] = '\0';
+            return;
+        }
+    }
+    KodStr *out = kod_str_new(len < 16 ? 32 : len * 2);
+    kod_copy(out->buf, a->buf, a->len);
+    kod_copy(out->buf + a->len, b->buf, b->len);
+    out->len = len;
+    out->buf[len] = '\0';
+    *place = out;
+    rc_release_c(a);
+}
+
 // Lexicographic compare on the byte buffers, with length-difference
 // tiebreaker (matches memcmp / strcmp semantics). Replaces the
 // previous direct `_strcmp` call inside compile_str_eq, which would
