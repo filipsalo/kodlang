@@ -590,10 +590,24 @@ memory goes on the receiver's free lists. Strings, vtables and other objects
 outside the counted heap are never changed, so they are handed over as they
 are.
 
-Each worker's `kqueue` has a user event that other threads trigger to wake it
-when they have put something in its inbox: a call to run, a result, a
-cancellation. A result goes to the inbox of the thread that spawned the
-task, and wakes the task waiting for it there.
+Each thread that has sent or been sent a call has an inbox: a call to run, a
+result, a cancellation, an operation on one of its channels. A message is
+counted where its thread reads the count without a system call, so a thread
+with nothing else to run looks at the count for 10 µs before it sleeps; only
+one that has said it is asleep is woken through a pipe in its `kqueue`. A
+result goes to the inbox of the thread that spawned the task, and wakes the
+task waiting for it there; an operation on a channel that doesn't wait (a
+send with room, a receive with a value there) is made as its message is
+read, without a task of its own.
+
+The kqueues are used through `kevent64`, whose `KEVENT_FLAG_IMMEDIATE` finds
+that nothing has come in 0.15 µs, where `kevent` takes 12 µs whatever its
+timeout (macOS 27, 2026-11-29): a look for I/O that doesn't wait, as a task
+that gives way makes, cost that much before. A round trip to a worker went
+from 10.8 to 5.5 µs for a call (`spawn worker f(x)` and `wait()`), and from
+10.8 to 2.7 µs for a `send` into another thread's channel; the spin costs a
+thread 10 µs of CPU each time it runs out of work (1000 calls a millisecond
+apart: 0.03 s more CPU than before, in 1.6 s).
 
 Every 10 ms the ticker marks each thread due, in that thread's copy of the
 section, and sets the one flag every thread's loops check, as before; it
@@ -627,9 +641,10 @@ a closed channel panics in the task that sent; a task cancelled while it
 waits on another thread's channel stops waiting, and so does the task doing
 the operation at home.
 
-- **Cost**: an operation on another thread's channel is two messages, a task
-  on the home thread and the copy of the value: 11 µs for a worker's `send`
-  into the first thread's buffered channel (2026-11-29, 10⁵ values). One on
+- **Cost**: an operation on another thread's channel is two messages and the
+  copy of the value, and a task on the home thread when it has to wait:
+  2.7 µs for a worker's `send` into the first thread's buffered channel
+  (2026-11-29, 10⁵ values; 11 µs before the inbox's count, above). One on
   its home thread costs what it did: an unbuffered send and receive between
   two tasks, 270–280 ns a round before and after; a `send_now` and
   `receive_now` pair, 41 ns before and 21 ns after, since a send or a

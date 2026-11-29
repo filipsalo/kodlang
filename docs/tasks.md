@@ -475,7 +475,7 @@ for _ in 0..tasks.cores() {
 ```
 
 Each value sent through it is copied. Its operations on another thread take
-about 11 µs each, so a value sent that way should stand for more work than
+about 3 µs each, so a value sent that way should stand for more work than
 that, and `select` takes only channels of its own thread
 ([how](concurrency.md#channels-between-threads)).
 

@@ -228,6 +228,13 @@ typedef struct {
     int wake[2];
     /* How many calls it is running, for kod_worker_pick. */
     _Atomic int64_t load;
+    /* How many messages wait, which its thread reads without a call; and
+     * whether it is asleep, so that a message must wake it through the pipe.
+     * Both sequentially consistent: a poster adds and then looks at `asleep`,
+     * the thread sets `asleep` and then looks again, so one of them sees the
+     * other (kod_inbox_sleep). */
+    _Atomic int64_t queued;
+    _Atomic int64_t asleep;
 } KodInbox;
 
 static KodInbox kod_inboxes[KOD_MAX_WORKERS + 1];
@@ -328,10 +335,26 @@ void kod_inbox_post(int64_t to, int64_t kind, int64_t id, int64_t root, int64_t 
     }
     box->tail = m;
     pthread_mutex_unlock(&box->lock);
-    /* A full pipe has wakings in it already. */
-    char byte = 1;
-    ssize_t r = write(box->wake[1], &byte, 1);
-    (void)r;
+    atomic_fetch_add(&box->queued, 1);
+    if (atomic_load(&box->asleep)) {
+        /* A full pipe has wakings in it already. */
+        char byte = 1;
+        ssize_t r = write(box->wake[1], &byte, 1);
+        (void)r;
+    }
+}
+
+/* How many messages wait in thread `number`'s inbox. */
+int64_t kod_inbox_queued(int64_t number) {
+    return atomic_load(&kod_inboxes[number].queued);
+}
+
+/* Thread `number` is about to sleep until its pipe wakes it (on 1), or is
+ * awake (0): how many messages wait, which it reads instead of sleeping when
+ * there are any. */
+int64_t kod_inbox_sleep(int64_t number, int64_t on) {
+    atomic_store(&kod_inboxes[number].asleep, on);
+    return atomic_load(&kod_inboxes[number].queued);
 }
 
 /* Takes the oldest message from thread `number`'s inbox into the four words
@@ -346,6 +369,7 @@ int64_t kod_inbox_take(int64_t number, int64_t *out) {
     }
     pthread_mutex_unlock(&box->lock);
     if (!m) return 0;
+    atomic_fetch_sub(&box->queued, 1);
     out[0] = m->kind;
     out[1] = m->id;
     out[2] = m->root;

@@ -481,7 +481,7 @@ func _take_next() -> Fiber {
     _scheduling += 1
     for true {
         for _head == len(_ready) {
-            if _io.len() == 0 {
+            if _io.len() == 0 and _inbox_waiter is none {
                 kod_panic_uncaught("all tasks are asleep: deadlock")
             }
             _poll(true)
@@ -914,91 +914,137 @@ func _settle[T](anon ch: Channel[T], anon s: _ChanState[T]) -> none {
 }
 
 // The operations of a handle whose channel is on another thread, each run
-// there (_chan_remote).
+// there (_chan_remote) as `op(wait)`: with `wait` false, an operation that
+// would wait gives back [] and isn't made, so that the home thread makes the
+// others as their message comes, without a task for each.
 func _remote_send[T](anon ch: Channel[T], anon value: T) -> none {
-    let _ = _chan_remote(ch.home, func() -> bool {
+    let _ = _chan_remote(ch.home, func(anon wait: bool) -> [bool] {
         let Some(s) = ch.here() else {
             panic("send on a closed channel")
         }
+        if not wait and not s.closed and s.sent + 1 - s.taken > ch.capacity {
+            return []
+        }
         s.send(value, capacity: ch.capacity)
-        return true
+        return [true]
     })
 }
 
 func _remote_send_now[T](anon ch: Channel[T], anon value: T) -> bool {
-    return _chan_remote(ch.home, func() -> bool {
+    return _chan_remote(ch.home, func(anon wait: bool) -> [bool] {
         let Some(s) = ch.here() else {
-            return false
+            return [false]
         }
-        return s.send_now(value, capacity: ch.capacity)
+        return [s.send_now(value, capacity: ch.capacity)]
     })
 }
 
 // The next value, as one or none (`T?` can't say which when `T` is
 // optional); waiting for it when `wait`, else only if it is there.
 func _remote_receive[T](anon ch: Channel[T], wait: bool) -> [T] {
-    return _chan_remote(ch.home, func() -> [T] {
+    let waits = wait
+    return _chan_remote(ch.home, func(anon now_or_later: bool) -> [[T]] {
         let Some(s) = ch.here() else {
-            return []
+            return [[]]
         }
         mut value: [T] = []
-        if wait {
+        if s.head < len(s.items) {
+            value = [s.take()]
+        } else if waits and not s.closed {
+            if not now_or_later {
+                return []
+            }
             if s.has_next() {
                 value = [s.take()]
             }
-        } else if s.head < len(s.items) {
-            value = [s.take()]
         } else {
             s.raise_failed()
         }
         _settle(ch, s)
-        return value
+        return [value]
     })
 }
 
 // 1 when closed (or gone, once closed and empty) and 0 if not, when
 // `closed`; else how many values are waiting.
 func _remote_count[T](anon ch: Channel[T], closed: bool) -> int64 {
-    return _chan_remote(ch.home, func() -> int64 {
+    return _chan_remote(ch.home, func(anon wait: bool) -> [int64] {
         let Some(s) = ch.here() else {
             if closed {
-                return 1
+                return [1]
             }
-            return 0
+            return [0]
         }
         if closed {
             if s.closed {
-                return 1
+                return [1]
             }
-            return 0
+            return [0]
         }
-        return len(s.items) - s.head
+        return [len(s.items) - s.head]
     })
 }
 
 func _remote_close[T](anon ch: Channel[T]) -> none {
-    let _ = _chan_remote(ch.home, func() -> bool {
+    let _ = _chan_remote(ch.home, func(anon wait: bool) -> [bool] {
         let Some(s) = ch.here() else {
             panic("close of a closed channel")
         }
         s.close()
         _settle(ch, s)
-        return true
+        return [true]
     })
 }
 
-// `body`, an operation on a channel, run on its home thread `home`; here,
+// `op(true)`, an operation on a channel, run on its home thread `home`; here,
 // when this is its home and it was sent (a closed one, then, gone from the
 // table).
-func _chan_remote[R](anon home: int64, anon body: func() -> R) -> R {
+func _chan_remote[R](anon home: int64, anon op: func(bool) -> [R]) -> R {
     if home == kod_thread_now() {
-        return body()
+        return op(true)[0]
     }
-    let back = _send_call_to(_WorkerCall[R](:body), to: home, kind: _CHAN)
-    if back.failure is panics.Panic(p) {
-        panics.again(p)
+    let call = _ChanCall[R](:op)
+    let root = _post_and_wait(_copy_out(call), to: home, kind: _CHAN)
+    if kod_send_adopt(root) is _ChanCall[R](back) {
+        if back.failure is panics.Panic(p) {
+            panics.again(p)
+        }
+        return back.result[0]
     }
-    return back.result[0]
+    panic("a channel's operation came back as another")
+}
+
+// An operation on a channel, sent to its home thread (_chan_remote).
+type _ChanCall[R] = shared struct {
+    op: (func(bool) -> [R])?
+    result: [R] = []
+    failure: panics.Panic? = none
+
+    // Makes it if it doesn't wait: whether it did (or panicked).
+    func run_now(self) -> bool {
+        let op = must self.op
+        mut done = false
+        self.failure = panics.run(func() {
+            let got = op(false)
+            if len(got) > 0 {
+                self.result = got
+                done = true
+            }
+        })
+        if done or self.failure is panics.Panic {
+            self.op = none
+            return true
+        }
+        return false
+    }
+
+    func run_remote(self) -> none {
+        let op = must self.op
+        self.op = none
+        self.failure = panics.run(func() {
+            self.result = op(true)
+        })
+    }
 }
 
 type _ChanState[T] = shared struct {
@@ -1286,7 +1332,32 @@ func _poll(anon block: bool) -> none {
         _scheduling -= 1
         return
     }
-    let n = _kq_wait(q, block)
+    // A message in the inbox needs no kevent; the thread sleeps only once
+    // none has come for a while, saying so first (kod_inbox_sleep).
+    mut wait = block
+    mut slept = false
+    mut here = 0
+    if _inbox_waiter is Fiber {
+        here = kod_thread_now()
+        if kod_inbox_queued(here) > 0 or (block and _ready_none() and _inbox_spin(here)) {
+            _inbox_wake()
+            wait = false
+        } else if block {
+            if kod_inbox_sleep(here, 1) > 0 {
+                let _ = kod_inbox_sleep(here, 0)
+                _inbox_wake()
+                wait = false
+            } else {
+                slept = true
+            }
+        }
+    }
+    let n = _kq_wait(q, wait)
+    if slept {
+        if kod_inbox_sleep(here, 0) > 0 {
+            _inbox_wake()
+        }
+    }
     let events = q + _KQ_EVENTS
     let end = events + n * _KEVENT
     mut ev = events
@@ -2235,7 +2306,12 @@ func _stack_free(anon base: int64) -> none {
 // One kqueue for the program, each registration one-shot, its udata the key
 // the scheduler finds the waiting task by. A struct kevent: ident (8 bytes),
 // filter (2), flags (2), fflags (4), data (8), udata (8).
-let _KEVENT: int64 = 32
+// A struct kevent64_s: the fields of a struct kevent where it has them, then
+// two words of `ext`. A kqueue takes kevent or kevent64 calls, not both, and
+// only kevent64 has a wait that doesn't wait in 0.15 µs (KEVENT_FLAG_IMMEDIATE),
+// where kevent's takes 12 µs to find nothing, whatever its timeout (2026-11-29).
+let _KEVENT: int64 = 48
+let _KEVENT_FLAG_IMMEDIATE: int64 = 1
 let _KQ_MAX: int64 = 64
 let _EV_ADD: int64 = 1
 let _EV_DELETE: int64 = 2
@@ -2263,9 +2339,11 @@ let _KQ_CHANGES_N: int64 = 8
 let _KQ_KEYS_N: int64 = 16
 let _KQ_KEYS: int64 = 24
 let _KQ_EVENTS: int64 = 32
-let _KQ_CHANGES: int64 = 32 + 64 * 32
-let _KQ_ONE: int64 = 32 + 128 * 32
-let _KQ_SIZE: int64 = 32 + 131 * 32
+let _KQ_CHANGES: int64 = 32 + 64 * _KEVENT
+let _KQ_ONE: int64 = 32 + 128 * _KEVENT
+let _KQ_SIZE: int64 = 32 + 131 * _KEVENT
+
+extern func kevent64(anon kq: int64, anon changes: int64, anon n_changes: int64, anon events: int64, anon n_events: int64, anon flags: int64, anon timeout: int64) -> int64
 
 // The kqueue's state, made at first use; 0 if it can't be.
 func _kq_open() -> int64 {
@@ -2289,6 +2367,8 @@ func _kevent_set(anon ev: int64, ident: int64, filter: int64, flags: int64, ffla
     unsafe.store32(ev + 12, fflags)
     unsafe.store64(ev + 16, data)
     unsafe.store64(ev + 24, udata)
+    unsafe.store64(ev + 32, 0)
+    unsafe.store64(ev + 40, 0)
 }
 
 func _kevent_flags(anon ev: int64) -> int64 {
@@ -2402,7 +2482,7 @@ func _kq_add(anon ident: int64, anon filter: int64, anon data: int64, anon key: 
     let kq = unsafe.load64(q + _KQ_FD)
     mut n = -1
     for true {
-        n = unsafe.c_int(libc.kevent(kq, one, 1, out, 1, 0))
+        n = unsafe.c_int(kevent64(kq, one, 1, out, 1, 0, 0))
         if n >= 0 or unsafe.errno() != _EINTR {
             break
         }
@@ -2426,20 +2506,19 @@ func _kq_drop_timer(anon key: int64) -> none {
         return
     }
     _kevent_set(q + _KQ_ONE, ident: key, filter: EVFILT_TIMER, flags: _EV_DELETE, fflags: 0, data: 0, udata: 0)
-    libc.kevent(unsafe.load64(q + _KQ_FD), q + _KQ_ONE, 1, 0, 0, 0)
+    kevent64(unsafe.load64(q + _KQ_FD), q + _KQ_ONE, 1, 0, 0, 0, 0)
 }
 
 // Waits for events, until one comes when `block`, else not at all: how many
 // came, from q + _KQ_EVENTS on.
 func _kq_wait(anon q: int64, anon block: bool) -> int64 {
-    // The third slot after _KQ_ONE is zeros: a timeout of none.
-    mut timeout = q + _KQ_ONE + 2 * _KEVENT
+    mut flags = _KEVENT_FLAG_IMMEDIATE
     if block {
-        timeout = 0
+        flags = 0
     }
     let kq = unsafe.load64(q + _KQ_FD)
     for true {
-        let n = unsafe.c_int(libc.kevent(kq, q + _KQ_CHANGES, unsafe.load64(q + _KQ_CHANGES_N), q + _KQ_EVENTS, _KQ_MAX, timeout))
+        let n = unsafe.c_int(kevent64(kq, q + _KQ_CHANGES, unsafe.load64(q + _KQ_CHANGES_N), q + _KQ_EVENTS, _KQ_MAX, flags, 0))
         // Whatever it returns, it has been through them all.
         unsafe.store64(q + _KQ_CHANGES_N, 0)
         if n >= 0 {
@@ -2461,6 +2540,8 @@ extern func kod_thread_now() -> int64
 extern func kod_inbox_fd(anon number: int64) -> int64
 extern func kod_inbox_post(anon to: int64, anon kind: int64, anon id: int64, anon root: int64, anon from: int64) -> none
 extern func kod_inbox_take(anon number: int64, anon out: int64) -> int64
+extern func kod_inbox_queued(anon number: int64) -> int64
+extern func kod_inbox_sleep(anon number: int64, anon on: int64) -> int64
 extern func kod_worker_pick() -> int64
 extern func kod_worker_done(anon number: int64) -> none
 // A copy of everything `value` reaches, for another thread (stdlib/rc.c), and
@@ -2478,6 +2559,12 @@ let _CHAN: int64 = 4
 // A call that runs on a worker.
 interface _Remote {
     func run_remote(self) -> none
+
+    // Runs it here and now if it doesn't wait: whether it did. A worker's call
+    // always runs as a task.
+    func run_now(self) -> bool {
+        return false
+    }
 }
 
 // What `spawn worker` sends: the call, as the function literal the parser
@@ -2507,6 +2594,9 @@ mut _remote_waiting: Map[int64, Fiber] = Map[int64, Fiber]()
 mut _remote_back: Map[int64, int64] = Map[int64, int64]()
 // On a worker: the tasks running calls, by sender and number.
 mut _remote_running: Map[int64, Fiber] = Map[int64, Fiber]()
+// The task that reads this thread's inbox, while it waits for a message
+// (_wait_inbox): _poll makes it ready when one has come.
+mut _inbox_waiter: Fiber? = none
 // Where kod_inbox_take puts a message: kind, number, root, sender.
 mut _message: int64 = 0
 
@@ -2551,11 +2641,19 @@ func _on_worker[T](anon body: func() -> T) -> T {
 // come back. Cancelled, it has that thread cancel the call's task, and goes on
 // waiting for it to end.
 func _send_call_to[T](anon call: _WorkerCall[T], to: int64, kind: int64) -> _WorkerCall[T] {
+    if kod_send_adopt(_post_and_wait(_copy_out(call), :to, :kind)) is _WorkerCall[T](c) {
+        return c
+    }
+    panic("a worker sent back another call")
+}
+
+// Posts the copy `root` to thread `to` and waits for what comes back.
+func _post_and_wait(anon root: int64, to: int64, kind: int64) -> int64 {
     _start_dispatch()
     _remote_sent += 1
     let id = _remote_sent
     let here = kod_thread_now()
-    kod_inbox_post(to, kind, id, _copy_out(call), here)
+    kod_inbox_post(to, kind, id, root, here)
     let me = _running()
     mut asked = false
     for not _remote_back.contains(id) {
@@ -2567,10 +2665,7 @@ func _send_call_to[T](anon call: _WorkerCall[T], to: int64, kind: int64) -> _Wor
         _park()
     }
     let _ = _remote_waiting.remove(id)
-    if kod_send_adopt(must _remote_back.remove(id)) is _WorkerCall[T](c) {
-        return c
-    }
-    panic("a worker sent back another call")
+    return must _remote_back.remove(id)
 }
 
 // Starts the workers, and on this thread a task that reads its inbox.
@@ -2592,25 +2687,33 @@ func _worker_main(anon number: int64) -> none {
 
 // Reads this thread's inbox: runs the calls sent here, each as a task, hands
 // back what calls sent from here gave, and cancels what is asked to be. Waits
-// on the inbox's pipe when it is empty.
+// for a message when it is empty (_wait_inbox).
 func _dispatch() -> none {
     let here = kod_thread_now()
     let fd = kod_inbox_fd(here)
+    _watch_inbox(fd)
     let scratch = unsafe.alloc(64)
     _message = unsafe.alloc(32)
     for true {
-        for libc.read(fd, scratch, 64) > 0 {}
+        // Until a read finds the pipe emptied, without the read that would
+        // find nothing.
+        for libc.read(fd, scratch, 64) == 64 {}
         for kod_inbox_take(here, _message) == 1 {
             let kind = unsafe.load64(_message)
             let id = unsafe.load64(_message + 8)
             let root = unsafe.load64(_message + 16)
             let from = unsafe.load64(_message + 24)
             if kind == _CALL or kind == _CHAN {
+                let job = kod_send_adopt(root)
+                if kind == _CHAN and job.run_now() {
+                    kod_inbox_post(from, _RESULT, id, _copy_out(job), here)
+                    continue
+                }
                 // Known from now on, so that a cancellation that comes before
                 // the task has started finds it.
                 let counted = kind == _CALL
                 let t = start_none(func() {
-                    _serve(id, :root, :from, :counted)
+                    _serve(id, :job, :from, :counted)
                 })
                 _remote_running[(from << 32) | id] = t.fiber
             } else if kind == _RESULT {
@@ -2624,24 +2727,68 @@ func _dispatch() -> none {
                 }
             }
         }
-        if _wait_event(fd, EVFILT_READ, 0) == 0 {
-            // The only task: wait here.
-            let p = unsafe.alloc(8)
-            unsafe.store32(p, fd)
-            unsafe.store32(p + 4, _POLLIN)
-            let _ = libc.poll(p, 1, -1)
-            unsafe.free(p)
+        _wait_inbox(here)
+    }
+}
+
+// Waits, as the running task, for a message in this thread's inbox, unless
+// one is there.
+func _wait_inbox(anon here: int64) -> none {
+    if kod_inbox_queued(here) > 0 {
+        return
+    }
+    _inbox_waiter = _running()
+    _park()
+}
+
+// The key the inbox's pipe has in the kqueue: no task's, and kept, so that it
+// wakes a thread asleep in _poll whenever a message is written to it.
+let _INBOX_KEY: int64 = -1
+let _EV_CLEAR: int64 = 32
+
+func _watch_inbox(anon fd: int64) -> none {
+    let q = _kq_open()
+    if q == 0 {
+        panic("no kqueue for the inbox")
+    }
+    _kevent_set(q + _KQ_ONE, ident: fd, filter: EVFILT_READ, flags: _EV_ADD | _EV_CLEAR, fflags: 0, data: 0, udata: _INBOX_KEY)
+    kevent64(unsafe.load64(q + _KQ_FD), q + _KQ_ONE, 1, 0, 0, 0, 0)
+}
+
+// How long a thread with nothing to run but its inbox looks at it before it
+// sleeps: a message that comes meanwhile costs no call to wake it.
+let _SPIN_NS: int64 = 10000
+
+// Whether a message came within _SPIN_NS.
+func _inbox_spin(anon here: int64) -> bool {
+    let until = time.monotonic_ns() + _SPIN_NS
+    for kod_inbox_queued(here) == 0 {
+        if time.monotonic_ns() >= until {
+            return false
         }
+    }
+    return true
+}
+
+// Whether no task is ready to run.
+func _ready_none() -> bool {
+    return _head == len(_ready)
+}
+
+// The inbox's task, ready to read what has come.
+func _inbox_wake() -> none {
+    if _inbox_waiter is Fiber(f) {
+        _inbox_waiter = none
+        _make_ready(f)
     }
 }
 
 // Runs a call sent from thread `from`, and sends it back. A `spawn worker`
 // call is `counted` among the worker's (kod_worker_pick); a channel's
 // operation isn't.
-func _serve(anon id: int64, root: int64, from: int64, counted: bool) -> none {
+func _serve(anon id: int64, job: _Remote, from: int64, counted: bool) -> none {
     let here = kod_thread_now()
     let key = (from << 32) | id
-    let job = kod_send_adopt(root)
     job.run_remote()
     let _ = _remote_running.remove(key)
     kod_inbox_post(from, _RESULT, id, _copy_out(job), here)
