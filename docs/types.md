@@ -1017,6 +1017,31 @@ ends in `? or default` as an optional's does. When `T` is itself optional, a
 failure and a `none` look the same, as for a `T??`. To stop on a failure,
 write `must r`, which prints the error's message.
 
+### The exit status of an error
+
+`Error` has a [provided method](#provided-methods), `exit_code(self) -> int64`,
+which gives 1. An error that reaches the end of `main` (declared `none or
+Error`) prints `error: <message>` and exits with the status that method gives,
+so a type can choose its own:
+
+```kod
+type Usage = struct {
+    message: str
+
+    func to_str(self) -> str {
+        return self.message
+    }
+
+    func exit_code(self) -> int64 {
+        return 2
+    }
+}
+
+func main() -> none or Error {
+    throw Usage(message: "usage: tool <file>")   // `error: usage: tool <file>`, status 2
+}
+```
+
 ### Recovering the concrete error type
 
 `Err(e)` binds `e` as the `Error` interface. To get back the concrete error

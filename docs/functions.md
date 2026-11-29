@@ -348,7 +348,7 @@ func main(argv: [str]) -> int64 {
 |---|---|
 | `int64` | the value returned |
 | `none` (or no return type) | 0 |
-| `none or Error` | 0; an error that reaches the end of `main` prints `panic: <message>` and exits with 1 |
+| `none or Error` | 0; an error that reaches the end of `main` prints `error: <message>` to stderr and exits with the error's `exit_code()`, 1 unless its type [says otherwise](types.md#the-exit-status-of-an-error) |
 
 `none or Error` is the one for a program that can fail: it can `throw`, and
 `try` passes a callee's error on to it. Any other return type is an error at

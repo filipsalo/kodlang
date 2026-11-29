@@ -644,6 +644,16 @@ void kod_panic(KodStr *msg) {
     kod_panic_text(msg->buf, (size_t)msg->len, 0, __builtin_frame_address(0));
 }
 
+// What `_main` (kodc.kod) shows of the error that ended `main`: `error: <msg>`,
+// after what the program printed.
+void kod_main_error(KodStr *msg) {
+    fflush(stdout);
+    fputs("error: ", stderr);
+    fwrite(msg->buf, 1, (size_t)msg->len, stderr);
+    fputc('\n', stderr);
+    fflush(stderr);
+}
+
 // As kod_panic, with a message that is this call's: what `must` made of an error.
 void kod_panic_owned(KodStr *msg) {
     kod_panic_text(msg->buf, (size_t)msg->len, msg, __builtin_frame_address(0));
