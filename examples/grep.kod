@@ -1,0 +1,124 @@
+// Search files for a regular expression on every core (docs/tasks.md#workers).
+//
+//   kod run examples/grep.kod PATTERN PATH...
+//
+// Prints `path:line:text` for each line that matches, in the order a search
+// of one file after another would: a directory is searched in the order of
+// its names, skipping those that start with `.`. Exit status: 0 when a line
+// matched, 1 when none did, 2 on a bad command line or pattern.
+//
+// The files go to the workers on one channel and what they found comes back
+// on another, with the file's number, so that this thread prints it in order.
+// A `regex.Regex` is a shared struct, which a worker can't be sent: each
+// compiles the pattern itself.
+import "io"
+import "posix"
+import "regex"
+import "tasks"
+
+type Usage = struct {
+    message: str
+
+    func to_str(self) -> str {
+        return self.message
+    }
+}
+
+// The files under `path`, in order, after those in `into`.
+func walk(anon path: str, into: [str]) -> [str] {
+    if io.is_file(path) {
+        return into + [path]
+    }
+    let Ok(names) = posix.list_dir(path) else {
+        return into
+    }
+    mut found = into
+    for name in names {
+        if not name.starts_with(".") {
+            found = walk(f"{path}/{name}", into: found)
+        }
+    }
+    return found
+}
+
+// A worker: the matching lines of each file it takes from `jobs`, sent on
+// `results` with the file's number.
+func search(anon pattern: str, jobs: tasks.Channel[(int64, str)], results: tasks.Channel[(int64, [str])]) -> int64 {
+    let re = must regex.compile(pattern)
+    mut searched = 0
+    for job in jobs {
+        let (number, path) = job
+        mut lines: [str] = []
+        if io.read_file(path) is str(text) {
+            for i, line in text.split("\n") {
+                if re.matches(line) {
+                    lines += [f"{path}:{i + 1}:{line}"]
+                }
+            }
+        }
+        results.send((number, lines))
+        searched += 1
+    }
+    return searched
+}
+
+func feed(anon jobs: tasks.Channel[(int64, str)], paths: [str]) -> none {
+    for number, path in paths {
+        jobs.send((number, path))
+    }
+    jobs.close()
+}
+
+// Whether a line matched. (`main` returns `int64`: no match is status 1 with
+// nothing said, which an error ending a `none or Error` main can't be.)
+func main(argv: [str]) -> int64 {
+    match run(argv) {
+        Ok(matched) -> {
+            if matched {
+                return 0
+            }
+            return 1
+        }
+        Err(e) -> {
+            kod_eprint(f"grep: {e.to_str()}")
+            return 2
+        }
+    }
+}
+
+func run(anon argv: [str]) -> bool or Error {
+    if len(argv) < 3 {
+        throw Usage(message: "usage: grep PATTERN PATH...")
+    }
+    let pattern = argv[1]
+    if regex.compile(pattern) is Err(e) {
+        throw Usage(message: f"bad pattern: {e.to_str()}")
+    }
+    mut paths: [str] = []
+    for path in argv[2..len(argv)] {
+        paths = walk(path, into: paths)
+    }
+    let jobs = tasks.Channel[(int64, str)](capacity: 64)
+    let results = tasks.Channel[(int64, [str])](capacity: 64)
+    for _ in 0..tasks.cores() {
+        spawn worker search(pattern, :jobs, :results)
+    }
+    spawn feed(jobs, :paths)
+    // What came before its turn, by file number.
+    mut early = Map[int64, [str]]()
+    mut next = 0
+    mut matched = false
+    for _ in 0..len(paths) {
+        let (number, lines) = must results.receive()
+        early[number] = lines
+        for early.get(next) is Some(ready) {
+            for line in ready {
+                print(line)
+                matched = true
+            }
+            let _ = early.remove(next)
+            next += 1
+        }
+    }
+    return matched
+}

@@ -1,0 +1,61 @@
+// Run examples/grep.kod on a tree of its own: what workers found is printed
+// in the order of the files, as one search after another would print it.
+import "io"
+import "libc"
+import "process"
+
+let KOD: str = "build/apps/kod/kod"
+let GREP: str = "build/apps/grep/grep"
+
+// `argv` run for at most `seconds`, after which it is killed.
+func bounded(anon argv: [str], seconds: int64) -> process.ProcessResult {
+    return process.run(["perl", "-e", "alarm shift; exec @ARGV or die", f"{seconds}"] + argv)
+}
+
+func scratch() -> str {
+    let dir = f"build/grep_example_{libc.getpid()}"
+    let _ = process.run(["rm", "-rf", dir])
+    let _ = process.run(["mkdir", "-p", f"{dir}/sub", f"{dir}/.hidden"])
+    return dir
+}
+
+func write(anon path: str, anon text: str) -> none {
+    assert io.write_file(path, text) == 0
+}
+
+test "grep prints the matches of every file in order" {
+    let built = bounded([KOD, "build", "examples/grep.kod"], seconds: 120)
+    if built.status != 0 {
+        fail(f"kod build: {built.stderr}")
+    }
+    let dir = scratch()
+    // Enough files that the workers finish them out of order.
+    mut want = ""
+    for i in 0..300 {
+        let name = f"{dir}/sub/f{1000 + i}.txt"
+        mut text = ""
+        for k in 0..(i % 13) * 50 {
+            text += f"line {k}\n"
+        }
+        text += "needle here\nnot it\n"
+        write(name, text)
+        want += f"{name}:{(i % 13) * 50 + 1}:needle here\n"
+    }
+    write(f"{dir}/a.txt", "a needle\n")
+    write(f"{dir}/.hidden/c.txt", "needle hidden\n")
+    let r = bounded([GREP, "needle", dir], seconds: 60)
+    let _ = process.run(["rm", "-rf", dir])
+    assert r.status == 0
+    assert r.stdout == f"{dir}/a.txt:1:a needle\n" + want
+    assert r.stderr == ""
+}
+
+test "grep exits with 1 when nothing matches and 2 on a bad pattern" {
+    let none_found = bounded([GREP, "zzz_never_written", "examples/grep.kod"], seconds: 60)
+    assert none_found.status == 1 and none_found.stdout == "" and none_found.stderr == ""
+    let bad = bounded([GREP, "(", "examples"], seconds: 60)
+    assert bad.status == 2
+    assert bad.stderr.starts_with("grep: bad pattern: ")
+    let usage = bounded([GREP, "x"], seconds: 60)
+    assert usage.status == 2 and usage.stderr == "grep: usage: grep PATTERN PATH...\n"
+}

@@ -477,7 +477,12 @@ for _ in 0..tasks.cores() {
 Each value sent through it is copied. Its operations on another thread take
 about 3 µs each, so a value sent that way should stand for more work than
 that; `select` takes such a channel too
-([how](concurrency.md#channels-between-threads)).
+([how](concurrency.md#channels-between-threads)). `examples/grep.kod` is a
+whole program built this way: workers take files from one channel and send
+back what matched on another, which the first thread prints in order. On 63 MB
+of assembly it takes 0.30 s on this Mac's 11 cores, as long as the system's
+`grep -rE`, and 0.98 s with `KOD_WORKERS=1`; its three largest files are most
+of the work, so more cores don't shorten it.
 
 The program's first thread isn't a worker: it goes on with its own tasks.
 Eight `spawn worker` calls of a loop that takes 208 ms on one thread take
