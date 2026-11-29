@@ -651,8 +651,21 @@ the operation at home.
   receive no longer wakes an empty list of waiting tasks.
 - **A channel that has been sent** is kept by its home thread until it is
   closed and empty: one never closed stays until the program ends.
-- **`select`** takes only channels whose home is its own thread; another
-  thread's panics, for now.
+- **`select`** takes channels of other threads too. One of its own thread
+  that can go is taken first; else it asks each other thread's channel, without
+  waiting, whether its arm can go, a receive taking the value there and then
+  if there is one, so that no other thread gets it; else a task asks each
+  home thread to say when its arm could go, and the `select` looks again once
+  one has, the others asked to stop. So a receive arm of another thread's
+  channel is taken only with its value, and a send arm when the channel had
+  room, or a receiver waiting, as it looked: should another thread fill it
+  before the send, the send waits, where on one thread nothing could come
+  between. Each look at another thread's channel is a round trip, about 3 µs:
+  a worker's `select` over two of the first thread's channels took 4.7 µs a
+  value, where a `for` over one took 2.8 µs (2026-11-29). A `select` over
+  channels of its own thread costs what it did, 540 ns a value when it waits,
+  and less when an arm can go at once (176 ns, from 218, since that is now
+  looked for first).
 - **`send_now` and `receive_now`** on another thread wait for the answer from
   home, though not for room or a value.
 

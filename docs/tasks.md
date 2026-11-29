@@ -476,7 +476,7 @@ for _ in 0..tasks.cores() {
 
 Each value sent through it is copied. Its operations on another thread take
 about 3 µs each, so a value sent that way should stand for more work than
-that, and `select` takes only channels of its own thread
+that; `select` takes such a channel too
 ([how](concurrency.md#channels-between-threads)).
 
 The program's first thread isn't a worker: it goes on with its own tasks.
@@ -486,5 +486,5 @@ fast; with `KOD_WORKERS=4`, 56 ms.
 
 ## What isn't built yet
 
-`select` on a channel that a worker got, or that came from one
-([channels between threads](concurrency.md#channels-between-threads)).
+A buffered send from a worker that doesn't wait for the channel's home thread
+to answer ([channels between threads](concurrency.md#channels-between-threads)).

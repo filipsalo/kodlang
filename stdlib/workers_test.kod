@@ -365,23 +365,120 @@ test "a worker waiting on this thread's channel is cancelled with its task" {
     assert time.monotonic_ns() - t0 < 5000000000
 }
 
-func pick_there(anon ch: tasks.Channel[int64]) -> int64 {
+// What a worker's `select` over channels of this thread picks.
+func pick_later(anon ch: tasks.Channel[int64]) -> int64 {
     mut got = -1
     select {
-        receive(ch) is v -> got = v? or 0
-        else -> got = -2
+        receive(ch) is v -> got = v? or -2
+        after(Duration(seconds: 5)) -> got = -3
     }
     return got
 }
 
-func select_remote() -> none {
-    let ch = tasks.Channel[int64](capacity: 1)
-    let _ = (spawn worker pick_there(ch)).wait()
+func send_later(anon ch: tasks.Channel[int64], value: int64) -> none {
+    time.sleep(Duration(ms: 20))
+    ch.send(value)
 }
 
-test "select on another thread's channel panics, for now" {
-    let caught = must panics.run(select_remote)
-    assert caught.message.contains("select")
+test "a worker's select waits for this thread's channel" {
+    let ch = tasks.Channel[int64](capacity: 1)
+    let t = spawn worker pick_later(ch)
+    spawn send_later(ch, value: 7)
+    assert t.wait() == 7
+}
+
+func pick_either(anon a: tasks.Channel[int64], b: tasks.Channel[int64]) -> (str, int64) {
+    mut got = ("", 0)
+    select {
+        receive(a) is v -> got = ("a", v? or -1)
+        receive(b) is v -> got = ("b", v? or -1)
+    }
+    return got
+}
+
+test "a worker's select takes the arm whose value came, and leaves the other's" {
+    let a = tasks.Channel[int64](capacity: 1)
+    let b = tasks.Channel[int64](capacity: 1)
+    let t = spawn worker pick_either(a, :b)
+    spawn send_later(b, value: 2)
+    assert t.wait() == ("b", 2)
+    // `a` was asked too, and gave nothing away.
+    a.send(1)
+    assert a.receive() == 1
+    assert b.receive_now() is none
+}
+
+func pick_now(anon ch: tasks.Channel[int64]) -> int64 {
+    mut got = -1
+    select {
+        receive(ch) is v -> got = v? or -2
+        else -> got = -9
+    }
+    return got
+}
+
+test "a worker's select with else looks without waiting" {
+    let ch = tasks.Channel[int64](capacity: 1)
+    assert (spawn worker pick_now(ch)).wait() == -9
+    ch.send(4)
+    assert (spawn worker pick_now(ch)).wait() == 4
+    ch.close()
+    assert (spawn worker pick_now(ch)).wait() == -2
+}
+
+func put_or_give_up(anon ch: tasks.Channel[int64], value: int64) -> bool {
+    mut sent = false
+    select {
+        send(ch, value) -> sent = true
+        after(Duration(ms: 30)) -> sent = false
+    }
+    return sent
+}
+
+test "a worker's select sends when this thread's channel has room" {
+    let ch = tasks.Channel[int64](capacity: 1)
+    assert (spawn worker put_or_give_up(ch, value: 5)).wait()
+    assert not (spawn worker put_or_give_up(ch, value: 6)).wait()
+    assert ch.receive() == 5
+    assert ch.waiting() == 0
+}
+
+func take_all(anon ch: tasks.Channel[int64], done: tasks.Channel[bool]) -> (int64, int64) {
+    mut count = 0
+    mut sum = 0
+    for true {
+        mut finished = false
+        select {
+            receive(ch) is v -> {
+                if v is int64(n) {
+                    count += 1
+                    sum += n
+                } else {
+                    finished = true
+                }
+            }
+            receive(done) -> finished = true
+        }
+        if finished {
+            return (count, sum)
+        }
+    }
+    return (count, sum)
+}
+
+test "two workers' selects take each value once" {
+    let ch = tasks.Channel[int64](capacity: 8)
+    let done = tasks.Channel[bool]()
+    let t1 = spawn worker take_all(ch, :done)
+    let t2 = spawn worker take_all(ch, :done)
+    for i in 1..1001 {
+        ch.send(i)
+    }
+    ch.close()
+    let (c1, s1) = t1.wait()
+    let (c2, s2) = t2.wait()
+    assert c1 + c2 == 1000
+    assert s1 + s2 == 500500
 }
 
 test "under a simulation a channel sent to a worker's call still works" {

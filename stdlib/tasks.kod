@@ -848,21 +848,62 @@ type Channel[T] = shared struct {
         panic("select takes only channels of its own thread; this one is another thread's (docs/concurrency.md)")
     }
 
-    // For `select` (Selectable).
+    func remote(self) -> bool {
+        if self.box.state is _ChanState[T](_) {
+            return false
+        }
+        return not (self.here() is _ChanState[T](_))
+    }
+
+    func took_remote(self) -> bool {
+        if len(self.fetched) > 0 {
+            return true
+        }
+        let (status, got) = _remote_take(self)
+        self.fetched = got
+        return status != 0
+    }
+
+    func can_send_remote(self) -> bool {
+        return _remote_room(self)
+    }
+
+    func watch_remote(self, sending: bool) -> none {
+        _remote_watch(self, :sending)
+    }
+
+    // For `select` (Selectable): another thread's channel is never ready
+    // here, and has its own way (`remote`).
     func ready_to_receive(self) -> bool {
-        return self.local_state().ready_to_receive()
+        if self.box.state is _ChanState[T](s) {
+            return s.ready_to_receive()
+        }
+        if self.here() is _ChanState[T](s) {
+            return s.ready_to_receive()
+        }
+        return false
     }
 
     func ready_to_send(self) -> bool {
-        return self.local_state().ready_to_send(capacity: self.capacity)
+        if self.box.state is _ChanState[T](s) {
+            return s.ready_to_send(capacity: self.capacity)
+        }
+        if self.here() is _ChanState[T](s) {
+            return s.ready_to_send(capacity: self.capacity)
+        }
+        return false
     }
 
     func wait_to_receive(self, anon fiber: Fiber) -> none {
-        self.local_state().receivers += [fiber]
+        if self.here() is _ChanState[T](s) {
+            s.receivers += [fiber]
+        }
     }
 
     func wait_to_send(self, anon fiber: Fiber) -> none {
-        self.local_state().senders += [fiber]
+        if self.here() is _ChanState[T](s) {
+            s.senders += [fiber]
+        }
     }
 }
 
@@ -982,6 +1023,72 @@ func _remote_count[T](anon ch: Channel[T], closed: bool) -> int64 {
             return [0]
         }
         return [len(s.items) - s.head]
+    })
+}
+
+// For a `select` on another thread: the next value if there is one now (1),
+// none and 2 once the channel is closed and empty, else 0.
+func _remote_take[T](anon ch: Channel[T]) -> (int64, [T]) {
+    return _chan_remote(ch.home, func(anon wait: bool) -> [(int64, [T])] {
+        let empty: [T] = []
+        let Some(s) = ch.here() else {
+            return [(2, empty)]
+        }
+        if s.head < len(s.items) {
+            let got = [s.take()]
+            _settle(ch, s)
+            return [(1, got)]
+        }
+        s.raise_failed()
+        if s.closed {
+            return [(2, empty)]
+        }
+        return [(0, empty)]
+    })
+}
+
+func _remote_room[T](anon ch: Channel[T]) -> bool {
+    return _chan_remote(ch.home, func(anon wait: bool) -> [bool] {
+        let Some(s) = ch.here() else {
+            return [true]
+        }
+        return [s.ready_to_send(capacity: ch.capacity)]
+    })
+}
+
+// Waits, on the home thread, until a receive (or a send, when `sending`) could
+// go, or the task is cancelled.
+func _remote_watch[T](anon ch: Channel[T], sending: bool) -> none {
+    let _ = _chan_remote(ch.home, func(anon wait: bool) -> [bool] {
+        let Some(s) = ch.here() else {
+            return [true]
+        }
+        let ready = func() -> bool {
+            if sending {
+                return s.ready_to_send(capacity: ch.capacity)
+            }
+            return s.ready_to_receive()
+        }
+        if ready() {
+            return [true]
+        }
+        if not wait {
+            return []
+        }
+        let me = _running()
+        for not ready() and not me.cancelled {
+            if sending {
+                s.senders += [me]
+            } else {
+                s.receivers += [me]
+                // A `select` that waits to send sees a receiver come.
+                if len(s.senders) > 0 {
+                    s.senders = _wake_all(s.senders)
+                }
+            }
+            _park()
+        }
+        return [true]
     })
 }
 
@@ -1752,6 +1859,25 @@ interface Selectable {
     func ready_to_send(self) -> bool
     func wait_to_receive(self, anon fiber: Fiber) -> none
     func wait_to_send(self, anon fiber: Fiber) -> none
+
+    // For a channel of another thread (docs/concurrency.md, "Channels between
+    // threads"), which the other four don't take: whether it is one; for a
+    // receive, whether a value or the close came, the value kept for
+    // `receive_now`; for a send, whether it had room or a receiver waiting;
+    // and waiting, on its home thread, until one of those could go.
+    func remote(self) -> bool {
+        return false
+    }
+
+    func took_remote(self) -> bool {
+        return false
+    }
+
+    func can_send_remote(self) -> bool {
+        return false
+    }
+
+    func watch_remote(self, sending: bool) -> none {}
 }
 
 // What a `select` waits for (parsing.parse_select): its arms in order, each
@@ -1762,6 +1888,9 @@ type Selector = shared struct {
     // For each arm, its index in `channels`, or -1.
     channel_at: [int64] = []
     waits: [int64] = []
+    // The watchers of the arms on another thread's channel, once `choose`
+    // needs them.
+    far: _SelectFar? = none
 
     func add_receive(self, anon ch: Selectable) -> none {
         self._add(0, :ch)
@@ -1784,9 +1913,99 @@ type Selector = shared struct {
         self.waits += [d.ns]
     }
 
+    // The arms on another thread's channel, with their watchers made when
+    // there are any.
+    func _remote_arms(self) -> [int64] {
+        mut out: [int64] = []
+        for i, kind in self.kinds {
+            if kind != 2 and self.channels[self.channel_at[i]].remote() {
+                out += [i]
+            }
+        }
+        if len(out) > 0 and self.far is none {
+            let far = _SelectFar()
+            for _ in self.kinds {
+                far.watchers += [none]
+                far.fired += [false]
+            }
+            self.far = far
+        }
+        return out
+    }
+
+    // An arm on another thread's channel that can go now, asked of the arms in
+    // `arms` that `fired` (all of them when `all`), starting at random: a
+    // receive takes its value then. -1 for none.
+    func _remote_ready(self, anon arms: [int64], all: bool) -> int64 {
+        if len(arms) == 0 {
+            return -1
+        }
+        let start = _random(len(arms))
+        for k in 0..len(arms) {
+            let i = arms[(start + k) % len(arms)]
+            let far = must self.far
+            if not all and not far.fired[i] {
+                continue
+            }
+            far.fired[i] = false
+            let ch = self.channels[self.channel_at[i]]
+            if self.kinds[i] == 0 and ch.took_remote() {
+                return i
+            }
+            if self.kinds[i] == 1 and ch.can_send_remote() {
+                return i
+            }
+        }
+        return -1
+    }
+
+    // A task for each arm in `arms` that has none, which wakes `me` once the
+    // arm's home says it could go.
+    func _watch(self, anon arms: [int64], me: Fiber) -> none {
+        let far = must self.far
+        for i in arms {
+            if far.watchers[i] is NoneTask {
+                continue
+            }
+            let ch = self.channels[self.channel_at[i]]
+            let sending = self.kinds[i] == 1
+            far.watchers[i] = start_none(func() {
+                ch.watch_remote(:sending)
+                far.watchers[i] = none
+                if not far.over {
+                    far.fired[i] = true
+                    _make_ready(me)
+                }
+            })
+        }
+    }
+
+    // `arm`, once the tasks asking other threads are told to stop.
+    func _chosen(self, anon arm: int64) -> int64 {
+        let Some(far) = self.far else {
+            return arm
+        }
+        far.over = true
+        for w in far.watchers {
+            if w is NoneTask(t) {
+                t.cancel()
+            }
+        }
+        return arm
+    }
+
     // The arm to run: one that can go now, at random among those; -1 for
     // `else` when none can and there is one; else, once one can, waiting.
     func choose(self, anon has_else: bool) -> int64 {
+        // Another thread's channel is never ready here: one of this thread's
+        // that is goes first, without asking which are another's.
+        let now = self._ready()
+        if len(now) > 0 {
+            return now[_random(len(now))]
+        }
+        if len(self._remote_arms()) > 0 {
+            return self._choose_remote(has_else)
+        }
         let me = _running()
         mut timer_key: int64 = 0
         mut timer_arm: int64 = -1
@@ -1818,6 +2037,63 @@ type Selector = shared struct {
                 }
             }
             for i, kind in self.kinds {
+                if kind == 0 {
+                    self.channels[self.channel_at[i]].wait_to_receive(me)
+                } else if kind == 1 {
+                    self.channels[self.channel_at[i]].wait_to_send(me)
+                }
+            }
+            _wait_turn(me)
+        }
+        return -1
+    }
+
+    // `choose` with arms on another thread's channel: one of this thread's that
+    // can go, else one of another thread's.
+    func _choose_remote(self, anon has_else: bool) -> int64 {
+        let me = _running()
+        let remote = self._remote_arms()
+        mut timer_key: int64 = 0
+        mut timer_arm: int64 = -1
+        mut first = true
+        for true {
+            let ready = self._ready()
+            if len(ready) > 0 {
+                _forget(timer_key)
+                return self._chosen(ready[_random(len(ready))])
+            }
+            let there = self._remote_ready(remote, all: first)
+            first = false
+            if there >= 0 {
+                _forget(timer_key)
+                return self._chosen(there)
+            }
+            if timer_key != 0 and not _io.contains(timer_key) {
+                return self._chosen(timer_arm)
+            }
+            if has_else {
+                return -1
+            }
+            if me.cancelled {
+                _forget(timer_key)
+                return self._chosen(self._cancelled_arm())
+            }
+            if timer_key == 0 {
+                timer_arm = self._soonest()
+                if timer_arm >= 0 {
+                    _io_next += 1
+                    timer_key = _io_next
+                    if _add_event(0, EVFILT_TIMER, self.waits[timer_arm], timer_key) != 0 {
+                        return self._chosen(timer_arm)
+                    }
+                    _io[timer_key] = me
+                }
+            }
+            self._watch(remote, :me)
+            for i, kind in self.kinds {
+                if _has_arm(remote, i) {
+                    continue
+                }
                 if kind == 0 {
                     self.channels[self.channel_at[i]].wait_to_receive(me)
                 } else if kind == 1 {
@@ -1862,6 +2138,24 @@ type Selector = shared struct {
         }
         return self._soonest()
     }
+}
+
+func _has_arm(anon xs: [int64], anon x: int64) -> bool {
+    for y in xs {
+        if y == x {
+            return true
+        }
+    }
+    return false
+}
+
+// For each arm of a `select` on another thread's channel: the task asking its
+// home to say when it could go, and whether it has said so; and whether the
+// `choose` is over, after which they say nothing.
+type _SelectFar = shared struct {
+    watchers: [NoneTask?] = []
+    fired: [bool] = []
+    over: bool = false
 }
 
 // Forgets a timer, taking it from kevent too if it has yet to come.
