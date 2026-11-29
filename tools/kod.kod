@@ -41,6 +41,7 @@ import "libc"
 import "posix"
 import "process"
 import "sort"
+import "tasks" { Task }
 import "unsafe"
 
 // A C file that modules of a program name, with the flags of the first
@@ -704,32 +705,66 @@ func run_fmt(anon args: [str]) -> int64 {
             files += found
         }
     }
+    // On the workers, a few files to a call, the results in order.
+    mut running: [Task[[FmtOutcome]]] = []
+    mut at = 0
+    for at < len(files) {
+        let end = min(at + FMT_CHUNK, len(files))
+        running += [spawn worker fmt_files(files[at..end], :check)]
+        at = end
+    }
     mut status: int64 = 0
-    for f in files {
+    for r in running {
+        for o in r.wait() {
+            if len(o.error) > 0 {
+                kod_eprint(o.error)
+                status = 1
+            } else if o.changed {
+                print(o.path)
+                if check {
+                    status = 1
+                }
+            }
+        }
+    }
+    return status
+}
+
+// How many files a call to a worker formats: enough that sending them costs
+// little, few enough that the workers share them out evenly.
+let FMT_CHUNK: int64 = 8
+
+// What formatting a file came to (fmt_files): whether it changed (or would,
+// with `--check`), or what went wrong.
+type FmtOutcome = struct {
+    path: str
+    changed: bool
+    error: str
+}
+
+// Formats each of `paths`, writing those that change unless `check`.
+func fmt_files(anon paths: [str], check: bool) -> [FmtOutcome] {
+    mut out: [FmtOutcome] = []
+    for f in paths {
         let read = io.read_file(f)
         if read is Error(e) {
-            kod_eprint(f"kod fmt: {e.to_str()}")
-            status = 1
+            out += [FmtOutcome(path: f, changed: false, error: f"kod fmt: {e.to_str()}")]
             continue
         }
         let source = must read
         let formatted = formatting.format(source, path: f)
         if formatted is Err(e) {
-            kod_eprint(e.to_str())
-            status = 1
+            out += [FmtOutcome(path: f, changed: false, error: e.to_str())]
             continue
         }
-        if formatted != source {
-            print(f)
-            if check {
-                status = 1
-            } else if io.write_file(f, formatted) != 0 {
-                kod_eprint(f"kod fmt: cannot write {f}")
-                status = 1
-            }
+        let changed = formatted != source
+        if changed and not check and io.write_file(f, formatted) != 0 {
+            out += [FmtOutcome(path: f, changed: true, error: f"kod fmt: cannot write {f}")]
+            continue
         }
+        out += [FmtOutcome(path: f, :changed, error: "")]
     }
-    return status
+    return out
 }
 
 // The `.kod` files below `dir`, sorted, but not those under a directory whose

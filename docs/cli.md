@@ -94,7 +94,8 @@ exit status is 1 if there are any.
 ```
 
 A file with a syntax error is left as it is; its errors are printed and the
-exit status is 1. `kod fmt` needs no build: it runs anywhere, not only in the
+exit status is 1. The files are formatted on every core (`spawn worker`,
+[Tasks](tasks.md#workers)), and named in the order of their paths. `kod fmt` needs no build: it runs anywhere, not only in the
 repository root.
 
 The formatter keeps the line breaks it is given; it only reorders import lines

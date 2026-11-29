@@ -165,10 +165,29 @@ $(LINK_STAMP):
 KOD_APP := build/apps/kod
 kod: $(KOD_APP)/kod
 
-$(KOD_APP)/kod: $(STAGE0_OBJS) $(COMPILER_LIB_OBJS) $(KOD_APP)/_kod.o $(KOD_APP)/runtime_main.o $(LINK_CFG)
+# `kod fmt` formats on workers: the driver imports `tasks`, which imports
+# these, and names tasks.c.
+KOD_TASKS_KOD := stdlib/tasks.kod stdlib/panics.kod stdlib/crypto/random.kod
+KOD_TASKS_OBJS := $(patsubst %.kod,$(KOD_APP)/_%.o,$(notdir $(KOD_TASKS_KOD))) $(KOD_APP)/tasks.o
+
+$(KOD_APP)/kod: $(STAGE0_OBJS) $(COMPILER_LIB_OBJS) $(KOD_APP)/_kod.o $(KOD_APP)/runtime_main.o $(KOD_TASKS_OBJS) $(LINK_CFG)
 	mkdir -p $(KOD_APP)
 	$(LINK) $(COMPILER_LINK_FLAGS) -o $@ \
-	    $(STAGE0_OBJS) $(COMPILER_LIB_OBJS) $(KOD_APP)/_kod.o $(KOD_APP)/runtime_main.o
+	    $(STAGE0_OBJS) $(COMPILER_LIB_OBJS) $(KOD_APP)/_kod.o $(KOD_APP)/runtime_main.o $(KOD_TASKS_OBJS)
+
+define kod_tasks_rule
+$(KOD_APP)/_$(basename $(notdir $(1))).s: $(1) $(KOD_DEPS)
+	mkdir -p $(KOD_APP)
+	$$(KODC) $$< > $$@
+
+$(KOD_APP)/_$(basename $(notdir $(1))).o: $(KOD_APP)/_$(basename $(notdir $(1))).s
+	$$(ASSEMBLE)
+endef
+$(foreach m,$(KOD_TASKS_KOD),$(eval $(call kod_tasks_rule,$(m))))
+
+$(KOD_APP)/tasks.o: stdlib/tasks.c $(LINK_CFG) $(C_HEADERS)
+	mkdir -p $(KOD_APP)
+	$(CC) $(CFLAGS) -c -o $@ $<
 
 $(KOD_APP)/_kod.s: tools/kod.kod $(COMPILER_KOD)
 	mkdir -p $(KOD_APP)
