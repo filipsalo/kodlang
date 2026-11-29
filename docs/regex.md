@@ -118,6 +118,12 @@ that starts with a literal string skips ahead with a search for it.
 Finding `\w+@\w+\.com` 13,000 times in a megabyte takes about 75 ms, and
 `(a|b)*c` 26,000 times about 100 ms; Go's `regexp` takes 32 and 35.
 
+A regex keeps the lists of ways it could still match from one call to the
+next, so a call on a short text costs little besides the matching:
+`r.matches(line)` on a line of assembly takes 290 ns (550 ns when each call
+made its own, 2026-11-29). A task that is preempted in the middle of a call
+holds them, and another task using the same regex meanwhile makes its own.
+
 `stdlib/regex_test.kod` checks the matches, groups, replacements and splits
 of some 1,200 cases against what Go's `regexp` gives
 (`stdlib/testdata/regex_cases.go` writes them).
