@@ -367,6 +367,28 @@ func main() -> int64 {
 }
 ```
 
+`process.exit(status)` ends the program now, with that exit status (its
+low 8 bits, 0 to 255), once what `print` wrote is flushed. Nothing else
+runs: not the rest of `main`, nor other tasks, nor workers. It never
+returns, so a function that ends in it needs no `return` after it. It is
+how a `none or Error` main ends with a status of its own and says
+nothing, as `grep` does when no line matches:
+
+```kod
+import "process"
+
+func found_any() -> bool {
+    return false
+}
+
+func main() -> none or Error {
+    if not found_any() {
+        process.exit(1)
+    }
+    print("found")
+}
+```
+
 ## Environment variables
 
 `stdlib/env.kod` reads and changes the process's environment. A program's

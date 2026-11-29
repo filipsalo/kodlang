@@ -125,7 +125,7 @@ The stdlib lives under `stdlib/` in the repository.
 | `primitives/int64`, `primitives/float64`, `primitives/str`, `primitives/bool` (and `int64_float`, `str_float`, which hold `to_float64` and `parse_float`, and `float_text`, which both float methods use) | Methods on the primitive types (`to_str`, `hash`, `parse_float`). Auto-loaded; not imported directly. |
 | `io` | `read_file`, `write_file`, and stdin/stdout/stderr helpers. |
 | `fs` | `FileSystem` interface with `DiskFs` (real disk) and `MemFs` (in-memory, for tests). |
-| `process` | `process.run(argv)` — spawn a subprocess and capture stdout/stderr/exit code. `process.exec(argv)` — replace the calling process (compiled programs only). |
+| `process` | `process.run(argv)` — spawn a subprocess and capture stdout/stderr/exit code. `process.exec(argv)` — replace the calling process (compiled programs only). `process.exit(status)` — end the program now. |
 | `env` | `get`, `set` and `unset` for environment variables. See [Built-ins](builtins.md#environment-variables). |
 | `time` | `monotonic_ns()`, `unix_ns()`, `Duration`, `sleep(d)`, and `Time` with `now()`, `parse(s)` and `parse_date(s)`. See [Time](time.md). |
 | `sets` | `Set[T]`, a hash set built on `Map`: `Set[str]()`, with `add`, `contains`, `remove(x) -> bool`, `values()` and `len`; `for x in s` goes over the elements in the order they were first added. |

@@ -351,7 +351,8 @@ func main(argv: [str]) -> int64 {
 | `none or Error` | 0; an error that reaches the end of `main` prints `error: <message>` to stderr and exits with the error's `exit_code()`, 1 unless its type [says otherwise](types.md#the-exit-status-of-an-error) |
 
 `none or Error` is the one for a program that can fail: it can `throw`, and
-`try` passes a callee's error on to it. Any other return type is an error at
+`try` passes a callee's error on to it. To end with a status of its own
+without an error, it calls [`process.exit(status)`](builtins.md#io). Any other return type is an error at
 `main`, as is a parameter other than one `[str]`.
 
 ## Methods
