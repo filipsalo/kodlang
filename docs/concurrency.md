@@ -572,6 +572,15 @@ through a slot of their own, which holds their address: four instructions
 more for each, which made the map benchmark 1.4% more instructions and the
 others under 1%, and the cycles of none move past the noise (±2%).
 
+A constant's shared copy (the one an index, `len` or `for` reads, which
+saves building the value at each read) is the thread's own as well, except
+an array of numbers or bools read by an index or `len`: that read takes no
+reference to the array nor to anything counted, and the thread that built
+it keeps it unchanged for good, so one pointer serves the process, set by
+the first thread to build it and read with a single load. Through the
+thread's offset, deflate's tables cost 2% (cycles, gzip and gunzip of a 1 MB
+source file); that much is gone with the one pointer.
+
 A copy is made by the sending thread, into its own heap, by the same
 description of each object's references that freeing uses
 (docs/memory-layout.md), and then handed over: the sender keeps no

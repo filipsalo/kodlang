@@ -89,6 +89,11 @@ type TypeKind = enum {
         return self is .KInt64 or self is .KBool or self is .KFloat64
     }
 
+    // An array whose elements are numbers or bools, which hold no references.
+    func is_scalar_array(self) -> bool {
+        return self is .KArray or self is .KArrayBool or self is .KArrayFloat64
+    }
+
     func is_array(self) -> bool {
         match self {
             .KArray -> return true
@@ -208,10 +213,12 @@ type SettledArgs = shared struct {
     kinds: [TypeKind]
 }
 
-// A saved shared_const_id and its path; see Codegen.share_begin.
+// A saved shared_const_id, its path and shared_const_untouched; see
+// Codegen.share_begin.
 type ConstShare = shared struct {
     id: int64
     path: str
+    untouched: bool
 }
 
 // The module `self.p` reads and what type parameters resolve to (see
@@ -1892,6 +1899,9 @@ type Codegen = shared struct {
     // the constant's shared copy, because its value can't escape: see read_const.
     shared_const_id: int64 = -1
     shared_const_path: str = ""
+    // Whether that read takes no reference to the copy, only its elements or
+    // length, so that one copy can serve every thread (read_process_const).
+    shared_const_untouched: bool = false
     // The `$shared` pointers this module's reads keep (see read_shared_const),
     // each emitted once.
     shared_refs: [str] = []
@@ -3555,8 +3565,11 @@ type Codegen = shared struct {
             return folded
         }
         if self.const_shared_kind(sig) {
-            let shareable = sig.return_kind is .KStr or (expr_id == self.shared_const_id and self.p.path == self.shared_const_path)
-            if shareable {
+            let here = expr_id == self.shared_const_id and self.p.path == self.shared_const_path
+            if here and self.shared_const_untouched and sig.return_kind.is_scalar_array() {
+                return self.read_process_const(self.const_label(expr_id))
+            }
+            if sig.return_kind is .KStr or here {
                 return self.read_shared_const(self.const_label(expr_id))
             }
         }
@@ -3653,6 +3666,43 @@ type Codegen = shared struct {
         self.emit_call("_rc_release_stub")
         self.push_wdata_addr(ref, dst: "x16", tmp: "x17")
         self.emit_load("x0", base: "x16")
+        self.emit_label(done)
+        return .VReg(name: "x0")
+    }
+
+    // The copy of the constant `lbl`, an array of numbers or bools, for a read
+    // that takes no reference to it (shared_const_untouched): any thread's,
+    // borrowed. Such a read touches neither the copy's count nor anything
+    // that has one, and the thread that built it never frees it nor changes
+    // it in place (its getter's cell keeps a reference to it for good), so
+    // the module keeps one pointer for the process, in place of a thread's own
+    // (read_shared_const): the read is a load, without the thread's offset.
+    // The first threads to read it may each build a copy; the pointer is
+    // stored after the copy is (stlr), and the read's loads go through it.
+    func read_process_const(self, anon lbl: str) -> Val {
+        let ref = f"{lbl}$shared$any$in${self.path_prefix}"
+        if not arrays.contains(self.shared_refs, ref) {
+            self.shared_refs += [ref]
+            self.println("\t.data")
+            self.println("\t.p2align 3")
+            self.println(f"{ref}:")
+            self.println("\t.quad 0")
+            self.println("\t.text")
+        }
+        let done = self.fresh("Lshared")
+        self.emit_op(.AddressPage, a: "x16", b: f"{ref}@PAGE")
+        self.emit_symbol_mem(load: true, reg: "x0", base: "x16", name: ref)
+        self.emit_jump_zero("x0", target: done, nonzero: true)
+        self.emit_call(f"{lbl}$shared")
+        if self.can_push() {
+            self.out_buf.push_data(f"\tadrp x16, {ref}@PAGE")
+            self.out_buf.push_data(f"\tadd x16, x16, {ref}@PAGEOFF")
+            self.out_buf.push_data(arm64.inst(0xc89ffe00, "stlr x0, [x16]"))
+        }
+        self.emit_mov("x17", src: "x0")
+        self.emit_call("_rc_release_stub")
+        self.emit_op(.AddressPage, a: "x16", b: f"{ref}@PAGE")
+        self.emit_symbol_mem(load: true, reg: "x0", base: "x16", name: ref)
         self.emit_label(done)
         return .VReg(name: "x0")
     }
@@ -4047,12 +4097,14 @@ type Codegen = shared struct {
         return k is .KStr or k is .KArray or k is .KArrayStr or k is .KArrayBool or k is .KArrayFloat64 or k is .KArrayEnum(_e)
     }
 
-    // Lets `expr_id`, if it reads a constant, use the shared copy, until share_end.
-    func share_begin(self, anon expr_id: int64) -> ConstShare {
-        let saved = ConstShare(id: self.shared_const_id, path: self.shared_const_path)
+    // Lets `expr_id`, if it reads a constant, use the shared copy, until
+    // share_end; `untouched` when what reads it takes no reference to it.
+    func share_begin(self, anon expr_id: int64, untouched: bool) -> ConstShare {
+        let saved = ConstShare(id: self.shared_const_id, path: self.shared_const_path, untouched: self.shared_const_untouched)
         if self.const_signature(expr_id) is Some(_sig) {
             self.shared_const_id = expr_id
             self.shared_const_path = self.p.path
+            self.shared_const_untouched = untouched
         }
         return saved
     }
@@ -4060,6 +4112,7 @@ type Codegen = shared struct {
     func share_end(self, anon saved: ConstShare) -> none {
         self.shared_const_id = saved.id
         self.shared_const_path = saved.path
+        self.shared_const_untouched = saved.untouched
     }
 
     // The label of the function that gives the constant `expr_id` reads.
@@ -12558,7 +12611,7 @@ type Codegen = shared struct {
                     return val
                 }
                 // An element that is not an array can't share the array it came from.
-                let share = self.share_begin(lhs)
+                let share = self.share_begin(lhs, untouched: true)
                 let val = self.compile_index(:lhs, :rhs)
                 self.share_end(share)
                 return val
@@ -16445,7 +16498,7 @@ type Codegen = shared struct {
                     return self.compile_fields(name, :args)
                 }
                 if name == "len" and len(args) == 1 and builtin {
-                    let share = self.share_begin(args[0].value)
+                    let share = self.share_begin(args[0].value, untouched: true)
                     let val = self.compile_len(args[0].value)
                     self.share_end(share)
                     return val
@@ -19061,7 +19114,7 @@ type Codegen = shared struct {
                 }
             }
             .ForEach(name, iter, body) -> {
-                let share = self.share_begin(iter)
+                let share = self.share_begin(iter, untouched: false)
                 self.loop_label_next = self.p.loop_labels.get(stmt_id)? or ""
                 self.compile_foreach(body, :name, iter_id: iter)
                 self.share_end(share)
