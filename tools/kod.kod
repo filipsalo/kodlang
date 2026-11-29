@@ -1032,7 +1032,7 @@ type ObjectKeys = shared struct {
     // path, as a test's scratch file has, which would only fill the cache), or
     // one that loads a missing module (its compile says so).
     func key(self, anon path: str) -> str {
-        if path.starts_with("/") and not (len(_project) > 0 and path.starts_with(_project + "/")) {
+        if not keeps(path) {
             return ""
         }
         mut seen: [str] = [path]
@@ -1054,6 +1054,13 @@ type ObjectKeys = shared struct {
         }
         return _sha256_hex(text)
     }
+}
+
+// Whether the object of the file at `path` is kept in `build/cache/`: not for
+// a file outside the project (an absolute path, as a test's scratch file has,
+// which would only fill the cache).
+func keeps(anon path: str) -> bool {
+    return not path.starts_with("/") or (len(_project) > 0 and path.starts_with(_project + "/"))
 }
 
 func object_keys(anon sh_kodc: str, stage0: [str]) -> ObjectKeys {
@@ -1189,7 +1196,7 @@ func build_program(entries: [str], app: str, exe_name: str, emit_main_cmd: str, 
     }
     // The C files the modules name.
     for job in plan.jobs {
-        if not compile_c(job, :obj_root, :cfg) {
+        if not compile_c(job, :obj_root, :cfg, :keys, :app) {
             return ""
         }
     }
@@ -1272,9 +1279,10 @@ func link_argv(anon cfg: build.LinkVars, exe_path: str, objs: [str], args: [str]
 
 // Compile the C file of `job` to its object in the tree under `obj_root`,
 // with `CC` and `CFLAGS` of the link configuration and then the flags of its
-// `kod:cc` line. Always, since the modules are compiled on every build too and
-// a C file is small. On failure the compiler has said why; false.
-func compile_c(anon job: CcJob, obj_root: str, cfg: build.LinkVars) -> bool {
+// `kod:cc` line, or take the object from `build/cache/` (docs/cli.md, step 3).
+// `keys` hashes the files; `app` names the files written beside the cache's.
+// On failure the compiler has said why; false.
+func compile_c(anon job: CcJob, obj_root: str, cfg: build.LinkVars, keys: ObjectKeys, app: str) -> bool {
     mut argv: [str] = build.split_words(build.link_value(cfg, name: "CC"))
     if len(argv) == 0 {
         kod_eprint("kod: link.cfg and link.local.cfg set no CC")
@@ -1292,12 +1300,90 @@ func compile_c(anon job: CcJob, obj_root: str, cfg: build.LinkVars) -> bool {
     if source[0] == '-' {
         source = f"./{source}"
     }
-    argv += ["-c", "-o", build.obj_path(root: obj_root, source: job.file), source]
+    let obj = build.obj_path(root: obj_root, source: job.file)
+    // The command and the text of the file name the headers it included, in
+    // `<first>.deps`; those and their text name the object.
+    mut first = ""
+    if keeps(job.file) and io.is_file(job.file) {
+        let command = " ".join(argv)
+        first = _sha256_hex(f"{command}\n{job.file} {keys.hash(job.file)}\n")
+        if io.read_file(f"{C_CACHE}/{first}.deps") is str(listed) {
+            let key = c_object_key(first, headers: split_lines(listed), :keys)
+            if len(key) > 0 and io.is_file(f"{C_CACHE}/{key}.o") and copy_file(f"{C_CACHE}/{key}.o", to: obj) {
+                return true
+            }
+        }
+    }
+    argv += ["-c", "-o", obj, source]
+    let deps = f"{C_CACHE}/{first}.{app}.d"
+    if len(first) > 0 {
+        if process.run(["mkdir", "-p", C_CACHE]).status != 0 {
+            first = ""
+        } else {
+            argv += ["-MMD", "-MF", deps]
+        }
+    }
     if run_check(argv) != 0 {
         kod_eprint(f"kod: compiling {job.file} failed")
         return false
     }
+    if len(first) > 0 {
+        keep_c_object(first, :obj, :deps, :source, :keys, :app)
+    }
     return true
+}
+
+// Where C objects are kept, beside the modules'.
+let C_CACHE: str = "build/cache"
+
+// The key of a C object: `first`, then the path and text of each header. ""
+// when a header is gone.
+func c_object_key(anon first: str, headers: [str], keys: ObjectKeys) -> str {
+    mut text = f"{first}\n"
+    for h in headers {
+        if len(h) == 0 {
+            continue
+        }
+        if not io.is_file(h) {
+            return ""
+        }
+        text += f"{h} {keys.hash(h)}\n"
+    }
+    return _sha256_hex(text)
+}
+
+// Put the object `obj`, just compiled, in the cache with the headers that
+// the dependency file `deps` lists (all but `source`), each written beside it
+// and renamed, so a build running alongside sees all of it or none. Not when
+// a name in it is escaped (a space or `$` in a path).
+func keep_c_object(anon first: str, obj: str, deps: str, source: str, keys: ObjectKeys, app: str) -> none {
+    let text = io.read_file(deps)? or ""
+    process.run(["rm", "-f", deps])
+    if len(text) == 0 or text.contains("\\ ") or text.contains("$") {
+        return
+    }
+    let words = build.split_words(text.replace("\\\n", to: " ").replace("\n", to: " ").replace("\t", to: " "))
+    mut headers: [str] = []
+    mut past_target = false
+    for w in words {
+        if not past_target {
+            past_target = w.ends_with(":")
+            continue
+        }
+        if w != source and w != "\\" {
+            headers += [w]
+        }
+    }
+    let key = c_object_key(first, :headers, :keys)
+    if len(key) == 0 {
+        return
+    }
+    let listed = f"{C_CACHE}/{first}.deps"
+    let cached = f"{C_CACHE}/{key}.o"
+    if copy_file(obj, to: f"{cached}.{app}.tmp") and io.write_file(f"{listed}.{app}.tmp", "\n".join(headers) + "\n") == 0 {
+        process.run(["mv", "-f", f"{cached}.{app}.tmp", cached])
+        process.run(["mv", "-f", f"{listed}.{app}.tmp", listed])
+    }
 }
 
 // An always-linked module cannot declare link inputs: make builds it without

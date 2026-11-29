@@ -330,12 +330,17 @@ type Project = struct {
     }
 
     // The C compiles: the `-c` calls other than link.cfg's `AS`, which
-    // assembles each module's `.s` with clang too.
+    // assembles each module's `.s` with clang too. Each without the dependency
+    // file it writes for the cache, which comes last (`-MMD -MF <path>`).
     func compiles(self) -> [str] {
         mut out: [str] = []
         for c in self.clang_calls() {
             if f" {c} ".contains(" -c ") and not f" {c} ".contains(" -x assembler ") {
-                out += [c]
+                mut call = c
+                if c.find(" -MMD -MF build/cache/") is int64(at) {
+                    call = c[0..at]
+                }
+                out += [call]
             }
         }
         return out
@@ -863,8 +868,34 @@ test "a C file is compiled again when it or its header or the flags change" {
         expect(p.run(["run", "entry.kod"]), 0, "121\n", "")
         write(local, f"CFLAGS := {flags} -DWHO=2\n")
         expect(p.run(["run", "entry.kod"]), 0, "122\n", "")
-        // Every build compiled it: four builds, four compiles.
+        // Every build that changed something compiled it: four compiles.
         assert len(p.compiles()) == 4
+        // Nothing changed: the object comes from the cache, for another program too.
+        expect(p.run(["run", "entry.kod"]), 0, "122\n", "")
+        p.write([File(name: "other.kod", text: entry_of(["lib"]))])
+        expect(p.run(["run", "other.kod"]), 0, "122\n", "")
+        assert len(p.compiles()) == 4
+        // Back to a header seen before: its object is still there.
+        p.write([File(name: "lib.h", text: "#define BASE 10\n")])
+        expect(p.run(["run", "entry.kod"]), 0, "112\n", "")
+        p.write([File(name: "lib.h", text: "#define BASE 20\n")])
+        expect(p.run(["run", "entry.kod"]), 0, "122\n", "")
+        assert len(p.compiles()) == 5
+    })
+}
+
+test "a C file outside the project is compiled every time" {
+    in_project(func(anon p: Project) {
+        let outside = f"{p.base}/outside"
+        quiet(["mkdir", "-p", outside])
+        write(f"{outside}/far.c", "#include \"kod_rt.h\"\nint64_t kod_far_value(void) { return 4; }\n")
+        write(f"{outside}/far.kod", "// kod:cc far.c\n\nextern func kod_far_value() -> int64\n\n" + "func main() -> int64 {\n    print(f\"{kod_far_value()}\")\n    return 0\n}\n")
+        expect(p.run(["run", f"{outside}/far.kod"]), 0, "4\n", "")
+        expect(p.run(["run", f"{outside}/far.kod"]), 0, "4\n", "")
+        assert len(p.compiles()) == 2
+        for c in p.compiles() {
+            assert not c.contains("-MMD")
+        }
     })
 }
 
