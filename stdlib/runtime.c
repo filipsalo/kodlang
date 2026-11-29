@@ -49,34 +49,37 @@ extern void kod_inspect_print_backtrace_from(int64_t fp)
 
 // Preemption (docs/tasks.md#preemption): each loop iteration and function
 // call loads kod_poll_flag (codegen.kod, emit_poll) and, when it is set, calls
-// kod_poll_stub, which counts kod_poll_budget down and at 0 calls
-// kod_poll_hook (stdlib/tasks.kod, _poll_due). Every 10 ms a thread sets the
-// flag (tasks.c), and the hook clears it and gives way; a simulation
-// (stdlib/sim.kod) keeps it set, so that the countdown, which the seed sets,
-// counts every check, and a task gives way at the same check each time.
+// kod_poll_stub. Bit 0 is the ticker's (tasks.c): every 10 ms it marks each
+// thread due (KodPoll.due, kod_wdata.h) and sets the bit for a moment; a check
+// that finds its thread due clears the mark and calls kod_poll_hook
+// (stdlib/tasks.kod, _poll_due), which gives way. The rest of the flag counts
+// the threads that run a simulation (stdlib/sim.kod), 2 each: it stays set,
+// so that every check counts down that thread's countdown, which the seed
+// sets, and a task gives way at the same check each time.
 int64_t kod_poll_flag = 0;
-int64_t kod_poll_budget = 1;
+KOD_WDATA KodPoll kod_poll = {.budget = 1, .store_budget = (int64_t)1 << 62};
 void (*kod_poll_hook)(void) = 0;
 // A store to what other tasks can reach (a shared struct's field, a module
 // variable) sets kod_poll_stored (codegen.kod, emit_store_mark); the next check
-// that finds it set clears it and counts kod_poll_store_budget down as well,
+// that finds it set clears it and counts KodPoll.store_budget down as well,
 // so that under a simulation a task is preempted more often right after it
 // changed what another may read. Outside one that countdown never runs out.
+// Under a simulation, too, what a module variable's initializer runs isn't
+// counted (kod_poll_hold), so that a seed preempts at the same checks whether
+// or not an earlier run worked the variable out: KodPoll.held is how many
+// initializers are under way, .kept and .store_kept the countdowns the
+// outermost one put aside.
 int64_t kod_poll_stored = 0;
-int64_t kod_poll_store_budget = (int64_t)1 << 62;
-// Under a simulation: what a module variable's initializer runs isn't counted
-// (kod_poll_hold), so that a seed preempts at the same checks whether or not an
-// earlier run worked the variable out. How many initializers are under way, and
-// the countdown the outermost one put aside.
-int64_t kod_poll_sim = 0;
-int64_t kod_poll_held = 0;
-int64_t kod_poll_kept = 0;
-int64_t kod_poll_store_kept = 0;
 
+// This thread's simulation keeps the flag set (`flag`), or no longer does,
+// with these countdowns.
 void kod_poll_set(int64_t flag, int64_t budget, int64_t store_budget) {
-    kod_poll_flag = flag;
-    kod_poll_budget = budget;
-    kod_poll_store_budget = store_budget;
+    KodPoll *p = &W(kod_poll);
+    if (flag && !p->flagged) __atomic_fetch_add(&kod_poll_flag, 2, __ATOMIC_RELAXED);
+    if (!flag && p->flagged) __atomic_fetch_sub(&kod_poll_flag, 2, __ATOMIC_RELAXED);
+    p->flagged = flag != 0;
+    p->budget = budget;
+    p->store_budget = store_budget;
 }
 
 // Under a simulation, which counted objects other tasks can reach: a byte for
@@ -88,8 +91,8 @@ void kod_poll_set(int64_t flag, int64_t budget, int64_t store_budget) {
 uint8_t *kod_reach_map = 0;
 
 void kod_poll_simulate(int64_t on) {
-    kod_poll_sim = on;
-    kod_poll_held = 0;
+    W(kod_poll).sim = on;
+    W(kod_poll).held = 0;
     // What was stored before doesn't count in the run.
     kod_poll_stored = 0;
     if (kod_reach_map) {
@@ -181,13 +184,24 @@ int64_t kod_poll_after_store(void) {
 }
 
 void kod_poll_slow(void) {
-    int64_t store_budget = kod_poll_store_budget;
+    KodPoll *p = &W(kod_poll);
+    int64_t store_budget = p->store_budget;
     kod_poll_by_store = store_budget <= 0;
-    kod_poll_budget = (int64_t)1 << 62;
-    kod_poll_store_budget = (int64_t)1 << 62;
+    p->budget = (int64_t)1 << 62;
+    p->store_budget = (int64_t)1 << 62;
     if (W(kod_no_preempt) || !kod_poll_hook) {
-        kod_poll_budget = 1;
-        kod_poll_store_budget = store_budget > 0 ? store_budget : 1;
+        p->budget = 1;
+        p->store_budget = store_budget > 0 ? store_budget : 1;
+        return;
+    }
+    kod_poll_hook();
+}
+
+// The ticker marked this thread due, outside a simulation.
+void kod_poll_tick(void) {
+    if (W(kod_no_preempt) || !kod_poll_hook) {
+        // At the next check.
+        W(kod_poll).due = 1;
         return;
     }
     kod_poll_hook();
@@ -269,13 +283,27 @@ void kod_poll_slow(void) {
     "add sp, sp, #832\n"
 
 // Called by a loop's check while kod_poll_flag is set. It changes x16, x17
-// and lr only (regalloc.kod, keeps_regs): the countdown in those, and when it
-// is out, a frame that keeps everything else around kod_poll_slow: x0-x17,
-// the flags, all of q0-q31 and the FP status, below the caller's red zone,
-// with a frame record whose return address is the caller's, so that a
-// backtrace from inside reads as the loop's.
+// and lr only (regalloc.kod, keeps_regs): outside a simulation it looks at
+// whether the ticker marked this thread due, under one it counts the
+// countdowns down, in those; and when it is time, a frame that keeps
+// everything else around kod_poll_tick or kod_poll_slow: x0-x17, the flags,
+// all of q0-q31 and the FP status, below the caller's red zone, with a frame
+// record whose return address is the caller's, so that a backtrace from
+// inside reads as the loop's.
 __attribute__((naked)) void kod_poll_stub(void) {
     __asm__(
+        KOD_WADDR("x16", "x17", "_kod_poll")
+        "ldr x17, [x16, #8]\n"
+        "cbnz x17, 4f\n"
+        "ldr x17, [x16]\n"
+        "cbz x17, 5f\n"
+        "str xzr, [x16]\n"
+        KOD_SAVE_ALL
+        "bl _kod_poll_tick\n"
+        KOD_RESTORE_ALL
+        "5:\n"
+        "ret\n"
+        "4:\n"
         "adrp x16, _kod_poll_stored@PAGE\n"
         "ldr x17, [x16, _kod_poll_stored@PAGEOFF]\n"
         "cbz x17, 2f\n"
@@ -293,17 +321,17 @@ __attribute__((naked)) void kod_poll_stub(void) {
         "ldrb w17, [x16, x17]\n"
         "cbz x17, 2f\n"
         "3:\n"
-        "adrp x16, _kod_poll_store_budget@PAGE\n"
-        "ldr x17, [x16, _kod_poll_store_budget@PAGEOFF]\n"
+        KOD_WADDR("x16", "x17", "_kod_poll")
+        "ldr x17, [x16, #24]\n"
         "sub x17, x17, #1\n"
-        "str x17, [x16, _kod_poll_store_budget@PAGEOFF]\n"
+        "str x17, [x16, #24]\n"
         "cbz x17, 1f\n"
         "tbnz x17, #63, 1f\n"
         "2:\n"
-        "adrp x16, _kod_poll_budget@PAGE\n"
-        "ldr x17, [x16, _kod_poll_budget@PAGEOFF]\n"
+        KOD_WADDR("x16", "x17", "_kod_poll")
+        "ldr x17, [x16, #16]\n"
         "sub x17, x17, #1\n"
-        "str x17, [x16, _kod_poll_budget@PAGEOFF]\n"
+        "str x17, [x16, #16]\n"
         "cbz x17, 1f\n"
         "tbnz x17, #63, 1f\n"
         "ret\n"
@@ -319,29 +347,22 @@ __attribute__((naked)) void kod_poll_stub(void) {
 // They change x16 and x17 only.
 __attribute__((naked)) void kod_poll_hold(void) {
     __asm__(
-        "adrp x16, _kod_poll_sim@PAGE\n"
-        "ldr x17, [x16, _kod_poll_sim@PAGEOFF]\n"
+        KOD_WADDR("x16", "x17", "_kod_poll")
+        "ldr x17, [x16, #8]\n"
         "cbz x17, 1f\n"
-        "adrp x16, _kod_poll_held@PAGE\n"
-        "ldr x17, [x16, _kod_poll_held@PAGEOFF]\n"
+        "ldr x17, [x16, #32]\n"
         "add x17, x17, #1\n"
-        "str x17, [x16, _kod_poll_held@PAGEOFF]\n"
+        "str x17, [x16, #32]\n"
         "sub x17, x17, #1\n"
         "cbnz x17, 1f\n"
-        "adrp x16, _kod_poll_budget@PAGE\n"
-        "ldr x17, [x16, _kod_poll_budget@PAGEOFF]\n"
-        "adrp x16, _kod_poll_kept@PAGE\n"
-        "str x17, [x16, _kod_poll_kept@PAGEOFF]\n"
-        "adrp x16, _kod_poll_budget@PAGE\n"
+        "ldr x17, [x16, #16]\n"
+        "str x17, [x16, #40]\n"
         "mov x17, #0x4000000000000000\n"
-        "str x17, [x16, _kod_poll_budget@PAGEOFF]\n"
-        "adrp x16, _kod_poll_store_budget@PAGE\n"
-        "ldr x17, [x16, _kod_poll_store_budget@PAGEOFF]\n"
-        "adrp x16, _kod_poll_store_kept@PAGE\n"
-        "str x17, [x16, _kod_poll_store_kept@PAGEOFF]\n"
-        "adrp x16, _kod_poll_store_budget@PAGE\n"
+        "str x17, [x16, #16]\n"
+        "ldr x17, [x16, #24]\n"
+        "str x17, [x16, #48]\n"
         "mov x17, #0x4000000000000000\n"
-        "str x17, [x16, _kod_poll_store_budget@PAGEOFF]\n"
+        "str x17, [x16, #24]\n"
         "1:\n"
         "ret\n");
 }
@@ -367,20 +388,16 @@ __attribute__((naked)) void kod_var_first(void) {
 
 __attribute__((naked)) void kod_poll_unhold(void) {
     __asm__(
-        "adrp x16, _kod_poll_held@PAGE\n"
-        "ldr x17, [x16, _kod_poll_held@PAGEOFF]\n"
+        KOD_WADDR("x16", "x17", "_kod_poll")
+        "ldr x17, [x16, #32]\n"
         "cbz x17, 1f\n"
         "sub x17, x17, #1\n"
-        "str x17, [x16, _kod_poll_held@PAGEOFF]\n"
+        "str x17, [x16, #32]\n"
         "cbnz x17, 1f\n"
-        "adrp x16, _kod_poll_kept@PAGE\n"
-        "ldr x17, [x16, _kod_poll_kept@PAGEOFF]\n"
-        "adrp x16, _kod_poll_budget@PAGE\n"
-        "str x17, [x16, _kod_poll_budget@PAGEOFF]\n"
-        "adrp x16, _kod_poll_store_kept@PAGE\n"
-        "ldr x17, [x16, _kod_poll_store_kept@PAGEOFF]\n"
-        "adrp x16, _kod_poll_store_budget@PAGE\n"
-        "str x17, [x16, _kod_poll_store_budget@PAGEOFF]\n"
+        "ldr x17, [x16, #40]\n"
+        "str x17, [x16, #16]\n"
+        "ldr x17, [x16, #48]\n"
+        "str x17, [x16, #24]\n"
         // What the initializer stored doesn't count either.
         "adrp x16, _kod_poll_stored@PAGE\n"
         "str xzr, [x16, _kod_poll_stored@PAGEOFF]\n"
@@ -522,9 +539,10 @@ static void kod_unwind_frame(uint64_t *fp, uint64_t pc) {
             cell[0] = 0;
             cell[1] = 0;
             // What kod_poll_hold put aside for it.
-            if (kod_poll_held > 0 && --kod_poll_held == 0) {
-                kod_poll_budget = kod_poll_kept;
-                kod_poll_store_budget = kod_poll_store_kept;
+            KodPoll *p = &W(kod_poll);
+            if (p->held > 0 && --p->held == 0) {
+                p->budget = p->kept;
+                p->store_budget = p->store_kept;
                 kod_poll_stored = 0;
             }
             if (state == 3) kod_var_wake(cell);

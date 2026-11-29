@@ -33,6 +33,20 @@ static inline void **kod_rc_lists(void) {
     return ((void ***)tsd)[kod_rkey];
 }
 
+/* A thread's preemption state (runtime.c, kod_poll_stub): whether the ticker
+ * has marked it due, whether it runs a simulation, and the simulation's
+ * countdowns. The offsets are the stub's. */
+typedef struct {
+    int64_t due;          /* 0 */
+    int64_t sim;          /* 8 */
+    int64_t budget;       /* 16 */
+    int64_t store_budget; /* 24 */
+    int64_t held;         /* 32 */
+    int64_t kept;         /* 40 */
+    int64_t store_kept;   /* 48 */
+    int64_t flagged;      /* 56: counted in kod_poll_flag */
+} KodPoll;
+
 /* This thread's copy of the per-thread variable `x`. */
 #define W(x) (*(__typeof__(&(x)))((char *)&(x) + kod_wbias()))
 

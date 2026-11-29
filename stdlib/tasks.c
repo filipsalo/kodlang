@@ -127,29 +127,46 @@ void kod_task_set_now(int64_t stack) {
     W(kod_task_now) = stack;
 }
 
-/* Preemption (docs/tasks.md#preemption). Every 10 ms a ticker thread sets
- * kod_poll_flag, which each loop iteration and function call checks: the check
- * calls kod_poll_stub (runtime.c), which has the task give way. */
+/* Preemption (docs/tasks.md#preemption). Every 10 ms a ticker thread marks
+ * each thread running Kod due and sets bit 0 of kod_poll_flag, which each loop
+ * iteration and function call checks, for KOD_TICK_US: the check calls
+ * kod_poll_stub (runtime.c), which has the task give way if its thread is due,
+ * and clears the mark. A thread that didn't come to a check in that time (it
+ * was in a system call, or the system didn't run it) gives way at the next. */
 #define KOD_PREEMPT_US 10000
+#define KOD_TICK_US 100
+#define KOD_MAX_WORKERS 256
 
 extern int64_t kod_poll_flag;
-extern int64_t kod_poll_sim;
+extern KodPoll kod_poll;
+
+/* Where each thread's mark is: thread 0's where the image has it, a worker's
+ * in its copy of the section (kod_worker_thread). */
+static int64_t *_Atomic kod_tick_marks[KOD_MAX_WORKERS + 1];
 
 static void *kod_ticker(void *arg) {
     (void)arg;
     for (;;) {
         usleep(KOD_PREEMPT_US);
-        kod_poll_flag = 1;
+        for (int i = 0; i <= KOD_MAX_WORKERS; i++) {
+            int64_t *mark = atomic_load_explicit(&kod_tick_marks[i], memory_order_relaxed);
+            if (!mark) continue;
+            *(volatile int64_t *)mark = 1;
+        }
+        __atomic_fetch_or(&kod_poll_flag, 1, __ATOMIC_RELEASE);
+        usleep(KOD_TICK_US);
+        __atomic_fetch_and(&kod_poll_flag, ~(int64_t)1, __ATOMIC_RELAXED);
     }
     return NULL;
 }
 
 /* A child made by fork has no ticker: its loops go on undisturbed. */
 static void kod_preempt_forked(void) {
-    if (!kod_poll_sim) kod_poll_flag = 0;
+    __atomic_fetch_and(&kod_poll_flag, ~(int64_t)1, __ATOMIC_RELAXED);
 }
 
 static void kod_preempt_begin(void) {
+    atomic_store(&kod_tick_marks[0], &kod_poll.due);
     pthread_atfork(NULL, NULL, kod_preempt_forked);
     pthread_t ticker;
     pthread_attr_t attr;
@@ -213,7 +230,6 @@ typedef struct {
     _Atomic int64_t load;
 } KodInbox;
 
-#define KOD_MAX_WORKERS 256
 static KodInbox kod_inboxes[KOD_MAX_WORKERS + 1];
 static int64_t kod_workers;
 static pthread_once_t kod_workers_once = PTHREAD_ONCE_INIT;
@@ -233,6 +249,7 @@ static void *kod_worker_thread(void *arg) {
     pthread_setspecific((pthread_key_t)kod_wkey, (void *)bias);
     pthread_setspecific((pthread_key_t)kod_rkey, (char *)rc_free_lists + bias);
     W(kod_thread_number) = number;
+    atomic_store(&kod_tick_marks[number], &W(kod_poll).due);
     kod_tasks_worker_main(number);
     return NULL;
 }

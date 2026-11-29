@@ -346,10 +346,11 @@ after all: a load, and a branch to a call out of line, after the function's
 `ret`, which isn't taken until the flag is set. The call goes to a stub that
 changes nothing a value may be in, so the passes see the check as before:
 text that may change memory and names no register. The thread sets the flag
-every 10 ms, and the stub counts a countdown down, 1 outside a simulation,
-and at 0 has the task give way and clears the flag; a simulation keeps the
-flag set and the countdown at what the seed says, so that every check calls
-the stub, a few instructions until the countdown is out. Measured against the
+every 10 ms, and outside a simulation the stub has the task give way; a
+simulation keeps the flag set and a countdown at what the seed says, so that
+every check calls the stub, a few instructions until the countdown is out.
+The countdown, and whether the thread simulates, are each thread's own
+(step 2, "How it works"). Measured against the
 page (best of 7 runs, 2026-11-27):
 
 | check at each loop iteration | qsort | sieve | loop |
@@ -584,9 +585,13 @@ when they have put something in its inbox: a call to run, a result, a
 cancellation. A result goes to the inbox of the thread that spawned the
 task, and wakes the task waiting for it there.
 
-The 10 ms ticker sets one flag every thread's loops check, as now; each
-thread gives way once per tick, and the ticker clears the flag when every
-thread running Kod has done so, or after 1 ms.
+Every 10 ms the ticker marks each thread due, in that thread's copy of the
+section, and sets the one flag every thread's loops check, as before; it
+clears the flag 100 µs later. A check that finds the flag set looks at its own
+thread's mark: a thread gives way once per tick, however many threads run,
+and one that missed the window (it was in a system call, say) gives way at
+the next. While the window is open a thread that has given way pays a call
+and a load at each check, 1% of the time.
 
 Under a [simulation](simulation.md) there are no workers: `spawn worker`
 runs the call as a task of the simulated program, copying its arguments
