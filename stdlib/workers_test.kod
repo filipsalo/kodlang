@@ -7,6 +7,7 @@ import "posix"
 import "process"
 import "sim"
 import "stream" { IoError }
+import "tasks"
 import "tasks" { Task }
 import "time"
 import "time" { Duration }
@@ -247,4 +248,154 @@ test "a constant table reads the same on every thread" {
         assert r.wait() == here
     }
     assert SQUARES[15] == 225
+}
+
+// --- Channels between threads (docs/concurrency.md) -----------------------------
+
+func crunch(anon jobs: tasks.Channel[str], results: tasks.Channel[(str, int64)]) -> none {
+    for text in jobs {
+        results.send((text, len(text)))
+    }
+}
+
+func feed(anon jobs: tasks.Channel[str], count: int64) -> none {
+    for i in 0..count {
+        jobs.send("x".repeat(i % 7))
+    }
+    jobs.close()
+}
+
+test "workers take jobs from one channel and send results on another" {
+    let jobs = tasks.Channel[str](capacity: 4)
+    let results = tasks.Channel[(str, int64)](capacity: 4)
+    for _ in 0..4 {
+        spawn worker crunch(jobs, :results)
+    }
+    spawn feed(jobs, count: 200)
+    mut total = 0
+    for _ in 0..200 {
+        let (text, n) = must results.receive()
+        assert n == len(text)
+        total += n
+    }
+    // 0..200 by 7s: 28 rounds of 0+1+...+6, then 0 to 3.
+    assert total == 28 * 21 + 6
+}
+
+func count_to(anon n: int64, out: tasks.Channel[int64]) -> int64 {
+    for i in 0..n {
+        out.send(i)
+    }
+    out.close()
+    return n
+}
+
+test "an unbuffered channel from a worker keeps its order and its close" {
+    let numbers = tasks.Channel[int64]()
+    let t = spawn worker count_to(100, out: numbers)
+    mut got: [int64] = []
+    for n in numbers {
+        got += [n]
+    }
+    assert t.wait() == 100
+    assert got == [i for i in 0..100]
+}
+
+func send_after_close(anon ch: tasks.Channel[int64]) -> bool {
+    ch.send(1)
+    return true
+}
+
+func closed_send() -> none {
+    let ch = tasks.Channel[int64](capacity: 1)
+    ch.close()
+    let _ = (spawn worker send_after_close(ch)).wait()
+}
+
+test "a send on a closed channel panics in the worker's call" {
+    let caught = must panics.run(closed_send)
+    assert caught.message == "send on a closed channel"
+}
+
+func made_there() -> tasks.Channel[int64] {
+    let ch = tasks.Channel[int64](capacity: 3)
+    ch.send(7)
+    ch.send(8)
+    return ch
+}
+
+test "a channel made on a worker works here, and both ways" {
+    let ch = (spawn worker made_there()).wait()
+    assert ch.receive() == 7
+    assert ch.receive_now() == 8
+    assert ch.receive_now() is none
+    assert ch.send_now(9)
+    ch.close()
+    assert ch.receive() == 9
+    assert ch.receive() is none
+}
+
+func echo_back(anon ch: tasks.Channel[int64]) -> tasks.Channel[int64] {
+    ch.send(5)
+    return ch
+}
+
+test "a channel that comes back is the one that went" {
+    let ch = tasks.Channel[int64](capacity: 2)
+    let back = (spawn worker echo_back(ch)).wait()
+    back.send(6)
+    assert ch.receive() == 5
+    assert ch.receive() == 6
+}
+
+func wait_forever(anon ch: tasks.Channel[int64]) -> int64 {
+    return ch.receive()? or -1
+}
+
+func cancel_wait() -> int64 or Error {
+    let ch = tasks.Channel[int64]()
+    let _t = spawn worker wait_forever(ch)
+    time.sleep(Duration(ms: 20))
+    throw IoError(kind: .Other, op: "give up", errno: 0, detail: "on purpose")
+}
+
+test "a worker waiting on this thread's channel is cancelled with its task" {
+    let t0 = time.monotonic_ns()
+    assert cancel_wait() is Err(_)
+    assert time.monotonic_ns() - t0 < 5000000000
+}
+
+func pick_there(anon ch: tasks.Channel[int64]) -> int64 {
+    mut got = -1
+    select {
+        receive(ch) is v -> got = v? or 0
+        else -> got = -2
+    }
+    return got
+}
+
+func select_remote() -> none {
+    let ch = tasks.Channel[int64](capacity: 1)
+    let _ = (spawn worker pick_there(ch)).wait()
+}
+
+test "select on another thread's channel panics, for now" {
+    let caught = must panics.run(select_remote)
+    assert caught.message.contains("select")
+}
+
+test "under a simulation a channel sent to a worker's call still works" {
+    mut runs = 0
+    sim.run(count: 3, body: func() {
+        let numbers = tasks.Channel[int64]()
+        let t = spawn worker count_to(5, out: numbers)
+        mut sum = 0
+        for n in numbers {
+            sum += n
+        }
+        assert t.wait() == 5
+        assert sum == 10
+        runs += 1
+    })
+    assert runs == 3
 }

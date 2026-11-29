@@ -599,6 +599,42 @@ static void rc_copy_later(RcCopy *c, void **place) {
     c->work[c->work_used++] = place;
 }
 
+/* A local box (kod_local_box): an object whose one reference, in slot 0, is
+ * its thread's own. A copy leaves it empty, as it does a weak box, and the
+ * boxes it emptied are noted, counted, for kod_sent_box. Bit 21 is never set
+ * otherwise on an object that isn't an array, since slot 21 is past the mask. */
+#define RC_LOCAL_MASK (RC_BOX_BIT | 1u)
+KOD_WDATA static void **rc_sent;
+KOD_WDATA static int64_t rc_sent_n, rc_sent_cap;
+
+void kod_local_box(void *p) {
+    if (!rc_is_counted(p)) return;
+    RcHdr *h = (RcHdr *)p - 1;
+    if ((h->info >> 8) != 1u) abort();
+    h->info |= RC_BOX_BIT << 8;
+}
+
+/* How many boxes the copies since emptied, and the last of them, counted for
+ * the caller, which there must be. */
+int64_t kod_sent_boxes(void) {
+    return W(rc_sent_n);
+}
+
+void *kod_sent_box(void) {
+    if (W(rc_sent_n) == 0) abort();
+    return W(rc_sent)[--W(rc_sent_n)];
+}
+
+static void rc_note_sent(void *p) {
+    if (W(rc_sent_n) == W(rc_sent_cap)) {
+        W(rc_sent_cap) = W(rc_sent_cap) ? W(rc_sent_cap) * 2 : 8;
+        W(rc_sent) = realloc(W(rc_sent), (size_t)W(rc_sent_cap) * sizeof(void *));
+        if (!W(rc_sent)) abort();
+    }
+    rc_retain_c(p);
+    W(rc_sent)[W(rc_sent_n)++] = p;
+}
+
 /* The copy of `p`, counted once more; its references still the original's,
  * each place noted to be copied in turn. */
 static void *rc_copy_ref(RcCopy *c, void *p) {
@@ -618,6 +654,9 @@ static void *rc_copy_ref(RcCopy *c, void *p) {
     c->to[at] = q;
     c->used++;
     if (mask == RC_BOX_BIT) {
+        *q = NULL;
+    } else if (mask == RC_LOCAL_MASK) {
+        if (*q) rc_note_sent(p);
         *q = NULL;
     } else if (mask == 0 && payload >= 16 && (char *)q[0] == (char *)p + 16) {
         /* A str or bytes: { buf, len } with the bytes after it in the block

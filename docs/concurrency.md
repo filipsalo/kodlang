@@ -521,12 +521,13 @@ type that can be copied without changing what the program means:
 - `int64`, `float64`, `bool`, `str`, `bytes`, and `none`;
 - arrays, `Map`s and `Set`s, tuples, plain structs, enums, optionals and
   unions of such types;
-- `T or Error`, whose error is copied as the value it is.
+- `T or Error`, whose error is copied as the value it is;
+- a `Channel[T]` of such a `T`, which isn't copied: the other thread gets the
+  same channel ([below](#channels-between-threads)).
 
 Not a `shared struct`, which is shared by reference, so that a copy would
 be a second struct where the program has one; not a function value or an
-interface (other than `Error`), which can hold one; not a `Task` or a
-`Channel`. Each of these is a compile error at the `spawn`, naming the type
+interface (other than `Error`), which can hold one; not a `Task`. Each of these is a compile error at the `spawn`, naming the type
 and the field or element that holds it.
 
 A copy keeps what was shared within the value: an array that holds one
@@ -608,11 +609,48 @@ and result as a worker would, so that a seed replays the same run. A child
 that `fork` made after the workers started has none of their threads, so it
 does the same.
 
+### Channels between threads
+
+A `Channel[T]` can be sent when a `T` can: as an argument of `spawn worker`,
+inside one, or in what the call gives back. It is the same channel on the
+other thread, not a copy of it. A channel stays on the thread that made it,
+its home: the values waiting in it and the tasks waiting on it are there.
+Elsewhere each `send`, `receive`, `for`, `close`, `send_now` and
+`receive_now` is a message to the home thread, which does it in a task of
+its own and sends the answer back, the way a `spawn worker` call goes and
+comes back. A value goes through as a copy, as an argument does.
+
+So a channel means what it does on one thread: an unbuffered send on a worker
+ends once a task, on any thread, has received the value; `close` on any
+thread ends every `for` over it once the values left are received; a send on
+a closed channel panics in the task that sent; a task cancelled while it
+waits on another thread's channel stops waiting, and so does the task doing
+the operation at home.
+
+- **Cost**: an operation on another thread's channel is two messages, a task
+  on the home thread and the copy of the value: 11 µs for a worker's `send`
+  into the first thread's buffered channel (2026-11-29, 10⁵ values). One on
+  its home thread costs what it did: an unbuffered send and receive between
+  two tasks, 270–280 ns a round before and after; a `send_now` and
+  `receive_now` pair, 41 ns before and 21 ns after, since a send or a
+  receive no longer wakes an empty list of waiting tasks.
+- **A channel that has been sent** is kept by its home thread until it is
+  closed and empty: one never closed stays until the program ends.
+- **`select`** takes only channels whose home is its own thread; another
+  thread's panics, for now.
+- **`send_now` and `receive_now`** on another thread wait for the answer from
+  home, though not for room or a value.
+
+The copy that goes to another thread is of the channel's handle: a struct
+with the number of its home thread and its number there, and a box that holds
+its state. The box is marked so that a copy leaves it empty (rc.c,
+`kod_local_box`), as a weak box does, and the copy notes each box it emptied,
+so that the home thread keeps the channel in its table of sent channels, by
+number. An operation on a handle whose box is empty goes to its home, or,
+when this is its home (the handle came back), to the table.
+
 ### Limits
 
-- **Channels between workers** aren't in this step: a worker gets its
-  arguments and gives back a result. A channel whose values are copied
-  across threads is the next step, on the same inboxes.
 - **No sharing on purpose**: a large read-only table that every worker
   needs is copied to each, or worked out by each from a module variable.
 

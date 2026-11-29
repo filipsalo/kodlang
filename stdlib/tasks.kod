@@ -681,52 +681,62 @@ func _wake_var(anon cell: int64) -> none {
 // (docs/tasks.md). A sender adds its value and then waits until at most
 // `capacity` of the values sent up to its own are still to be received: with
 // 0, until its own is.
+//
+// The handle of a channel whose state is on `home`, the thread that made it
+// (docs/concurrency.md, "Channels between threads"). A copy for another thread
+// has an empty box: its operations are calls to `home`, which keeps the state
+// of each channel sent in _sent_channels.
 type Channel[T] = shared struct {
     capacity: int64 = 0
-    // Sent and not received: `items` from `head` on.
-    items: [T] = []
-    head: int64 = 0
-    sent: int64 = 0
-    taken: int64 = 0
-    closed: bool = false
-    // The panic that ended the generator whose channel it is.
-    failed: panics.Panic? = none
-    // Tasks waiting to receive, and to have what they sent received.
-    receivers: [Fiber] = []
-    senders: [Fiber] = []
+    home: int64 = kod_thread_now()
+    box: _ChanBox = _local_box(_ChanState[T]())
+    // On another thread: what `has_next` received, for `take`.
+    fetched: [T] = []
+
+    // The state, when it is on this thread: in the box, or, for a handle that
+    // came back, in the table.
+    func here(self) -> _ChanState[T]? {
+        if self.box.state is _ChanState[T](s) {
+            return s
+        }
+        if self.home == kod_thread_now() and _sent_channels.get(self.box.number) is _ChanBox(b) and b.state is _ChanState[T](s) {
+            return s
+        }
+        return none
+    }
 
     func send(self, anon value: T) -> none {
-        if self.closed {
-            panic("send on a closed channel")
-        }
-        // A cancelled task's send isn't made.
-        if _running().cancelled {
+        // Tested here, not through `here`, whose optional would be a cell made
+        // at every operation.
+        if self.box.state is _ChanState[T](s) {
+            s.send(value, capacity: self.capacity)
             return
         }
-        _handed_over(value)
-        self.items += [value]
-        self.sent += 1
-        let ticket = self.sent
-        self.receivers = _wake_all(self.receivers)
-        for self.taken < ticket - self.capacity and not _running().cancelled {
-            if self.closed {
-                panic("send on a closed channel")
-            }
-            self.senders += [_running()]
-            _park()
+        if self.here() is _ChanState[T](s) {
+            s.send(value, capacity: self.capacity)
+            return
         }
+        _remote_send(self, value)
     }
 
     // Adds `value` if the channel is open and has room; whether it did.
     func send_now(self, anon value: T) -> bool {
-        if self.closed or len(self.items) - self.head >= self.capacity {
-            return false
+        if self.box.state is _ChanState[T](s) {
+            if s.closed or len(s.items) - s.head >= self.capacity {
+                return false
+            }
+            _handed_over(value)
+            s.items += [value]
+            s.sent += 1
+            if len(s.receivers) > 0 {
+                s.receivers = _wake_all(s.receivers)
+            }
+            return true
         }
-        _handed_over(value)
-        self.items += [value]
-        self.sent += 1
-        self.receivers = _wake_all(self.receivers)
-        return true
+        if self.here() is _ChanState[T](s) {
+            return s.send_now(value, capacity: self.capacity)
+        }
+        return _remote_send_now(self, value)
     }
 
     // The next value, once there is one; none once the channel is closed and
@@ -742,17 +752,322 @@ type Channel[T] = shared struct {
     // whether one can. `for v in ch` is `has_next` and `take`: nothing runs
     // between them, since a task gives way only where it waits.
     func has_next(self) -> bool {
+        if self.box.state is _ChanState[T](s) {
+            return s.has_next()
+        }
+        if self.here() is _ChanState[T](s) {
+            return s.has_next()
+        }
+        if len(self.fetched) > 0 {
+            return true
+        }
+        let got = _remote_receive(self, wait: true)
+        self.fetched = got
+        return len(got) > 0
+    }
+
+    // The next value if there is one now, without waiting; none otherwise.
+    func receive_now(self) -> T? {
+        if self.box.state is _ChanState[T](s) {
+            if s.head < len(s.items) {
+                let value = s.take()
+                if s.closed {
+                    _settle(self, s)
+                }
+                return value
+            }
+            s.raise_failed()
+            return none
+        }
+        if self.here() is _ChanState[T](s) {
+            let got = s.receive_now()
+            _settle(self, s)
+            return got
+        }
+        if len(self.fetched) > 0 {
+            return self.take()
+        }
+        let got = _remote_receive(self, wait: false)
+        if len(got) > 0 {
+            return got[0]
+        }
+        return none
+    }
+
+    // The next value, which `has_next` said is there.
+    func take(self) -> T {
+        if len(self.fetched) > 0 {
+            let value = self.fetched[0]
+            self.fetched = []
+            return value
+        }
+        if self.box.state is _ChanState[T](s) {
+            let value = s.take()
+            if s.closed {
+                _settle(self, s)
+            }
+            return value
+        }
+        let s = self.local_state()
+        let value = s.take()
+        _settle(self, s)
+        return value
+    }
+
+    func close(self) -> none {
+        if self.here() is _ChanState[T](s) {
+            s.close()
+            _settle(self, s)
+            return
+        }
+        _remote_close(self)
+    }
+
+    // Whether it is closed: nothing more can be sent, though values sent before
+    // may still be waiting.
+    func is_closed(self) -> bool {
+        if self.here() is _ChanState[T](s) {
+            return s.closed
+        }
+        return _remote_count(self, closed: true) != 0
+    }
+
+    // How many values were sent and are still to be received.
+    func waiting(self) -> int64 {
+        if self.here() is _ChanState[T](s) {
+            return len(s.items) - s.head
+        }
+        return _remote_count(self, closed: false)
+    }
+
+    // The state, which a generator's channel and `select` need here.
+    func local_state(self) -> _ChanState[T] {
+        if self.here() is _ChanState[T](s) {
+            return s
+        }
+        panic("select takes only channels of its own thread; this one is another thread's (docs/concurrency.md)")
+    }
+
+    // For `select` (Selectable).
+    func ready_to_receive(self) -> bool {
+        return self.local_state().ready_to_receive()
+    }
+
+    func ready_to_send(self) -> bool {
+        return self.local_state().ready_to_send(capacity: self.capacity)
+    }
+
+    func wait_to_receive(self, anon fiber: Fiber) -> none {
+        self.local_state().receivers += [fiber]
+    }
+
+    func wait_to_send(self, anon fiber: Fiber) -> none {
+        self.local_state().senders += [fiber]
+    }
+}
+
+// What a channel's box holds, whatever its type.
+interface _ChanHome {
+    func is_done(self) -> bool
+}
+
+// A channel's state, on its home thread only (kod_local_box): a copy of the
+// box for another thread arrives empty. `number` is the channel's on its home.
+type _ChanBox = shared struct {
+    state: _ChanHome?
+    number: int64
+}
+
+extern func kod_local_box(anon box: _ChanBox) -> none
+extern func kod_sent_boxes() -> int64
+extern func kod_sent_box() -> _ChanBox
+
+// The channels this thread made, and those of them sent elsewhere by number,
+// kept until they are closed and empty.
+mut _channels_made: int64 = 0
+mut _sent_channels: Map[int64, _ChanBox] = Map[int64, _ChanBox]()
+
+func _local_box(anon state: _ChanHome) -> _ChanBox {
+    _channels_made += 1
+    let box = _ChanBox(:state, number: _channels_made)
+    kod_local_box(box)
+    return box
+}
+
+// A copy of everything `value` reaches, for another thread; the channels in
+// it are kept here, for their operations from there.
+func _copy_out(anon value: _Remote) -> int64 {
+    let root = kod_send_copy(value)
+    for kod_sent_boxes() > 0 {
+        let box = kod_sent_box()
+        _sent_channels[box.number] = box
+    }
+    return root
+}
+
+// Once a sent channel is closed and empty, this thread forgets it: from then
+// on, operations from elsewhere find it closed.
+func _settle[T](anon ch: Channel[T], anon s: _ChanState[T]) -> none {
+    if s.closed and s.is_done() and len(_sent_channels) > 0 {
+        let _ = _sent_channels.remove(ch.box.number)
+    }
+}
+
+// The operations of a handle whose channel is on another thread, each run
+// there (_chan_remote).
+func _remote_send[T](anon ch: Channel[T], anon value: T) -> none {
+    let _ = _chan_remote(ch.home, func() -> bool {
+        let Some(s) = ch.here() else {
+            panic("send on a closed channel")
+        }
+        s.send(value, capacity: ch.capacity)
+        return true
+    })
+}
+
+func _remote_send_now[T](anon ch: Channel[T], anon value: T) -> bool {
+    return _chan_remote(ch.home, func() -> bool {
+        let Some(s) = ch.here() else {
+            return false
+        }
+        return s.send_now(value, capacity: ch.capacity)
+    })
+}
+
+// The next value, as one or none (`T?` can't say which when `T` is
+// optional); waiting for it when `wait`, else only if it is there.
+func _remote_receive[T](anon ch: Channel[T], wait: bool) -> [T] {
+    return _chan_remote(ch.home, func() -> [T] {
+        let Some(s) = ch.here() else {
+            return []
+        }
+        mut value: [T] = []
+        if wait {
+            if s.has_next() {
+                value = [s.take()]
+            }
+        } else if s.head < len(s.items) {
+            value = [s.take()]
+        } else {
+            s.raise_failed()
+        }
+        _settle(ch, s)
+        return value
+    })
+}
+
+// 1 when closed (or gone, once closed and empty) and 0 if not, when
+// `closed`; else how many values are waiting.
+func _remote_count[T](anon ch: Channel[T], closed: bool) -> int64 {
+    return _chan_remote(ch.home, func() -> int64 {
+        let Some(s) = ch.here() else {
+            if closed {
+                return 1
+            }
+            return 0
+        }
+        if closed {
+            if s.closed {
+                return 1
+            }
+            return 0
+        }
+        return len(s.items) - s.head
+    })
+}
+
+func _remote_close[T](anon ch: Channel[T]) -> none {
+    let _ = _chan_remote(ch.home, func() -> bool {
+        let Some(s) = ch.here() else {
+            panic("close of a closed channel")
+        }
+        s.close()
+        _settle(ch, s)
+        return true
+    })
+}
+
+// `body`, an operation on a channel, run on its home thread `home`; here,
+// when this is its home and it was sent (a closed one, then, gone from the
+// table).
+func _chan_remote[R](anon home: int64, anon body: func() -> R) -> R {
+    if home == kod_thread_now() {
+        return body()
+    }
+    let back = _send_call_to(_WorkerCall[R](:body), to: home, kind: _CHAN)
+    if back.failure is panics.Panic(p) {
+        panics.again(p)
+    }
+    return back.result[0]
+}
+
+type _ChanState[T] = shared struct {
+    // Sent and not received: `items` from `head` on.
+    items: [T] = []
+    head: int64 = 0
+    sent: int64 = 0
+    taken: int64 = 0
+    closed: bool = false
+    // The panic that ended the generator whose channel it is.
+    failed: panics.Panic? = none
+    // Tasks waiting to receive, and to have what they sent received.
+    receivers: [Fiber] = []
+    senders: [Fiber] = []
+
+    func is_done(self) -> bool {
+        return self.head == len(self.items) and self.failed is none
+    }
+
+    func send(self, anon value: T, capacity: int64) -> none {
+        if self.closed {
+            panic("send on a closed channel")
+        }
+        // A cancelled task's send isn't made.
+        if _running().cancelled {
+            return
+        }
+        _handed_over(value)
+        self.items += [value]
+        self.sent += 1
+        let ticket = self.sent
+        if len(self.receivers) > 0 {
+            self.receivers = _wake_all(self.receivers)
+        }
+        for self.taken < ticket - capacity and not _running().cancelled {
+            if self.closed {
+                panic("send on a closed channel")
+            }
+            self.senders += [_running()]
+            _park()
+        }
+    }
+
+    func send_now(self, anon value: T, capacity: int64) -> bool {
+        if self.closed or len(self.items) - self.head >= capacity {
+            return false
+        }
+        _handed_over(value)
+        self.items += [value]
+        self.sent += 1
+        if len(self.receivers) > 0 {
+            self.receivers = _wake_all(self.receivers)
+        }
+        return true
+    }
+
+    func has_next(self) -> bool {
         for self.head == len(self.items) and not self.closed and not _running().cancelled {
             self.receivers += [_running()]
             // A `select` that waits to send sees a receiver come.
-            self.senders = _wake_all(self.senders)
+            if len(self.senders) > 0 {
+                self.senders = _wake_all(self.senders)
+            }
             _park()
         }
         self.raise_failed()
         return self.head < len(self.items)
     }
 
-    // The next value if there is one now, without waiting; none otherwise.
     func receive_now(self) -> T? {
         if self.head < len(self.items) {
             return self.take()
@@ -768,24 +1083,14 @@ type Channel[T] = shared struct {
         }
     }
 
-    // For `select` (Selectable).
     func ready_to_receive(self) -> bool {
         return self.head < len(self.items) or self.closed
     }
 
-    func ready_to_send(self) -> bool {
-        return self.closed or self.sent - self.taken < self.capacity or len(self.receivers) > 0
+    func ready_to_send(self, capacity: int64) -> bool {
+        return self.closed or self.sent - self.taken < capacity or len(self.receivers) > 0
     }
 
-    func wait_to_receive(self, anon fiber: Fiber) -> none {
-        self.receivers += [fiber]
-    }
-
-    func wait_to_send(self, anon fiber: Fiber) -> none {
-        self.senders += [fiber]
-    }
-
-    // The next value, which `has_next` said is there.
     func take(self) -> T {
         let value = self.items[self.head]
         self.head += 1
@@ -794,7 +1099,9 @@ type Channel[T] = shared struct {
             self.items = self.items[self.head..len(self.items)]
             self.head = 0
         }
-        self.senders = _wake_all(self.senders)
+        if len(self.senders) > 0 {
+            self.senders = _wake_all(self.senders)
+        }
         return value
     }
 
@@ -1169,7 +1476,7 @@ type _Gen[T] = shared struct {
             }
             return
         }
-        ch.failed = failed
+        ch.local_state().failed = failed
         ch.close()
     }
 }
@@ -1214,9 +1521,10 @@ type _GenRef[T] = shared struct {
         if _running().cancelled {
             return -1
         }
-        let Some(ch) = self.ch else {
+        let Some(handle) = self.ch else {
             return -1
         }
+        let ch = handle.local_state()
         if ch.closed {
             panic("send on a closed channel")
         }
@@ -1232,13 +1540,14 @@ type _GenRef[T] = shared struct {
         if _running().cancelled {
             return -1
         }
-        let Some(ch) = self.ch else {
+        let Some(handle) = self.ch else {
             return -1
         }
+        let ch = handle.local_state()
         if ch.closed {
             panic("send on a closed channel")
         }
-        if ch.taken >= ticket - ch.capacity {
+        if ch.taken >= ticket - handle.capacity {
             return 1
         }
         ch.senders += [_running()]
@@ -2163,6 +2472,8 @@ extern func kod_send_adopt(anon root: int64) -> _Remote
 let _CALL: int64 = 1
 let _RESULT: int64 = 2
 let _CANCEL: int64 = 3
+// An operation on a channel whose home is the thread it goes to.
+let _CHAN: int64 = 4
 
 // A call that runs on a worker.
 interface _Remote {
@@ -2222,13 +2533,13 @@ func _on_worker[T](anon body: func() -> T) -> T {
     if _sim is _Sim or kod_workers_start() == 0 {
         // No workers: it runs here, on a copy, so that a seed runs the same
         // (or there are none, after fork or with KOD_WORKERS=0).
-        let there = kod_send_adopt(kod_send_copy(call))
+        let there = kod_send_adopt(_copy_out(call))
         there.run_remote()
-        if kod_send_adopt(kod_send_copy(there)) is _WorkerCall[T](c) {
+        if kod_send_adopt(_copy_out(there)) is _WorkerCall[T](c) {
             back = c
         }
     } else {
-        back = _send_call(call)
+        back = _send_call_to(call, to: kod_worker_pick(), kind: _CALL)
     }
     if back.failure is panics.Panic(p) {
         panics.again(p)
@@ -2236,15 +2547,15 @@ func _on_worker[T](anon body: func() -> T) -> T {
     return back.result[0]
 }
 
-// Sends `call` to a worker and waits for it to come back. Cancelled, it has
-// the worker cancel the call's task, and goes on waiting for it to end.
-func _send_call[T](anon call: _WorkerCall[T]) -> _WorkerCall[T] {
+// Sends `call` to thread `to`, as a message of `kind`, and waits for it to
+// come back. Cancelled, it has that thread cancel the call's task, and goes on
+// waiting for it to end.
+func _send_call_to[T](anon call: _WorkerCall[T], to: int64, kind: int64) -> _WorkerCall[T] {
     _start_dispatch()
     _remote_sent += 1
     let id = _remote_sent
     let here = kod_thread_now()
-    let to = kod_worker_pick()
-    kod_inbox_post(to, _CALL, id, kod_send_copy(call), here)
+    kod_inbox_post(to, kind, id, _copy_out(call), here)
     let me = _running()
     mut asked = false
     for not _remote_back.contains(id) {
@@ -2294,11 +2605,12 @@ func _dispatch() -> none {
             let id = unsafe.load64(_message + 8)
             let root = unsafe.load64(_message + 16)
             let from = unsafe.load64(_message + 24)
-            if kind == _CALL {
+            if kind == _CALL or kind == _CHAN {
                 // Known from now on, so that a cancellation that comes before
                 // the task has started finds it.
+                let counted = kind == _CALL
                 let t = start_none(func() {
-                    _serve(id, :root, :from)
+                    _serve(id, :root, :from, :counted)
                 })
                 _remote_running[(from << 32) | id] = t.fiber
             } else if kind == _RESULT {
@@ -2323,13 +2635,17 @@ func _dispatch() -> none {
     }
 }
 
-// Runs a call sent from thread `from`, and sends it back.
-func _serve(anon id: int64, root: int64, from: int64) -> none {
+// Runs a call sent from thread `from`, and sends it back. A `spawn worker`
+// call is `counted` among the worker's (kod_worker_pick); a channel's
+// operation isn't.
+func _serve(anon id: int64, root: int64, from: int64, counted: bool) -> none {
     let here = kod_thread_now()
     let key = (from << 32) | id
     let job = kod_send_adopt(root)
     job.run_remote()
     let _ = _remote_running.remove(key)
-    kod_inbox_post(from, _RESULT, id, kod_send_copy(job), here)
-    kod_worker_done(here)
+    kod_inbox_post(from, _RESULT, id, _copy_out(job), here)
+    if counted {
+        kod_worker_done(here)
+    }
 }

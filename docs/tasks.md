@@ -142,12 +142,15 @@ for n in numbers {                                // until it is closed
 | `ch.receive() -> T?` | the next value; waits while there is none, and gives `none` once the channel is closed and every value has been received |
 | `ch.close()` | no more values will come: those waiting to receive get `none` once the rest are received |
 | `for v in ch` | receives each value until the channel is closed and empty |
+| `ch.is_closed() -> bool` | whether it is closed (values sent before may still wait to be received) |
+| `ch.waiting() -> int64` | how many values were sent and are still to be received |
 
 Sending on a closed channel, or closing one twice, panics, as in Go; so does a
 send still waiting when its channel is closed. A channel can carry any value,
-shared structs too: every task is on the one thread. A channel of an
-optional type can't tell `none` sent from closed, as `T?` of an optional is
-that optional.
+shared structs too, when its tasks are on one thread; one that goes to a
+[worker](#workers) carries only values a worker could be sent, each as a copy.
+A channel of an optional type can't tell `none` sent from closed, as `T?` of
+an optional is that optional.
 
 ## `select`
 
@@ -452,6 +455,30 @@ call returns or the program ends.
   started (the child has none of their threads). Such a call sees the module
   variables of the thread it runs on.
 
+A `tasks.Channel[T]` can be sent when a `T` can: the worker gets the same
+channel, not a copy of it, so workers can take jobs from one channel and send
+results to another:
+
+<!-- no-check -->
+```kod
+func crunch(anon jobs: tasks.Channel[str], results: tasks.Channel[int64]) -> none {
+    for text in jobs {
+        results.send(count(text))
+    }
+}
+
+let jobs = tasks.Channel[str](capacity: 16)
+let results = tasks.Channel[int64](capacity: 16)
+for _ in 0..tasks.cores() {
+    spawn worker detached crunch(jobs, results)
+}
+```
+
+Each value sent through it is copied. Its operations on another thread take
+about 11 µs each, so a value sent that way should stand for more work than
+that, and `select` takes only channels of its own thread
+([how](concurrency.md#channels-between-threads)).
+
 The program's first thread isn't a worker: it goes on with its own tasks.
 Eight `spawn worker` calls of a loop that takes 208 ms on one thread take
 33 ms on this Mac's 11 cores (5 performance, 6 efficiency), 6.3 times as
@@ -459,5 +486,5 @@ fast; with `KOD_WORKERS=4`, 56 ms.
 
 ## What isn't built yet
 
-Channels between workers: a worker gets its arguments and gives back a
-result ([step 2](concurrency.md#building-it)).
+`select` on a channel that a worker got, or that came from one
+([channels between threads](concurrency.md#channels-between-threads)).
