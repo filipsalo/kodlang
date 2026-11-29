@@ -264,16 +264,19 @@ static void kod_inbox_init(int64_t number) {
     fcntl(box->wake[1], F_SETFL, O_NONBLOCK);
 }
 
+/* How many cores the machine has running, at least 1 (tasks.cores). */
+int64_t kod_cores(void) {
+    int cores = 0;
+    size_t len = sizeof(cores);
+    if (sysctlbyname("hw.activecpu", &cores, &len, NULL, 0) != 0 || cores < 1) cores = 1;
+    return cores;
+}
+
 static void kod_workers_begin(void) {
     int64_t n = -1;
     const char *env = getenv("KOD_WORKERS");
     if (env && *env) n = atoll(env);
-    if (n < 0 || (n == 0 && strcmp(env, "0") != 0)) {
-        int cores = 0;
-        size_t len = sizeof(cores);
-        if (sysctlbyname("hw.activecpu", &cores, &len, NULL, 0) != 0 || cores < 1) cores = 1;
-        n = cores;
-    }
+    if (n < 0 || (n == 0 && strcmp(env, "0") != 0)) n = kod_cores();
     if (n > KOD_MAX_WORKERS) n = KOD_MAX_WORKERS;
     kod_workers_started = 1;
     for (int64_t i = 0; i <= n; i++) kod_inbox_init(i);

@@ -245,6 +245,7 @@ for k in countdown(1000000) {
 | `tasks.all(fs: [func() -> T or Error]) -> [T] or Error` | runs each call as a task and gives back their results in order, or the first error to come, after cancelling the others |
 | `tasks.first(fs: [func() -> T or Error]) -> T or Error` | runs each as a task and gives back the first result that isn't an error, cancelling the others, or the last error when all fail |
 | `tasks.map_concurrently(xs: [T], f: func(T) -> U, limit: int64) -> [U]` | `f` of each of `xs`, in order, with at most `limit` calls running at a time |
+| `tasks.cores() -> int64` | how many cores the machine has running, at least 1: a limit for `map_concurrently` over work that keeps a core busy, such as child processes that compute |
 | `tasks.Mutex()` | `lock()` waits until no other task holds it, `unlock()` lets the next one have it |
 
 A `Mutex` is for a value that must not change between being read and written
@@ -259,13 +260,18 @@ A task that would wait for the outside world lets the others run meanwhile:
 - reading and writing a `posix.Fd`, and so a socket, a pipe to a child or
   anything [streams](io.md) are built on, including TLS and HTTP;
 - `tcp` accepting and connecting;
-- waiting for a child process (`process.Child.wait`).
+- waiting for a child process (`process.Child.wait`), and so `process.run`
+  and `process.output`, which read its output as it comes;
+- `posix.poll`: on one descriptor it waits as a read or write does; on
+  several it waits for each in turn, 5 ms at a time, looking at all of them
+  in between, so one that becomes ready while it waits for another is seen
+  within 5 ms.
 
 While the others have nothing to do either, the program waits for the first
 of those events (`kevent`). A program with one task just blocks there, as
 without tasks.
 
-Still holding up every task: `posix.poll`, `io.read_stdin_line` and the rest
+Still holding up every task: `io.read_stdin_line` and the rest
 of `io`'s standard input (read through C's buffered `FILE`), looking up a
 host name (`getaddrinfo` has no form that doesn't block), and reading a
 regular file, which is ready at once. Two tasks waiting to read one

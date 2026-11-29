@@ -449,6 +449,56 @@ type Ready = shared struct {
 
 // Wait until a descriptor in `read` can be read or one in `write` written
 // without waiting, or until `timeout` passes. See docs/io.md.
+// With tasks (docs/tasks.md, "Waiting for I/O"), `poll`'s wait while the
+// others run, leaving the `count` pollfds at `fds` as libc.poll does: on one
+// descriptor, until it is ready; on several, on each in turn for at most
+// POLL_TURN_NS, looking at all of them in between. The first `reads` wait to
+// read, the rest to write; `ms` is the most to wait, or -1. 1 when it has
+// waited, 2 when the task is cancelled, 0 when there are no tasks to run
+// meanwhile, and the caller is to block.
+func _poll_giving_way(anon fds: int64, count: int64, reads: int64, ms: int64) -> int64 {
+    mut live: [int64] = []
+    for i in 0..count {
+        if unsafe.c_int(unsafe.load32(fds + 8 * i)) >= 0 {
+            live += [i]
+        }
+    }
+    let started = monotonic_ns()
+    mut turn = 0
+    for true {
+        if unsafe.c_int(libc.poll(fds, count, 0)) > 0 {
+            return 1
+        }
+        mut limit = -1
+        if ms >= 0 {
+            limit = ms * 1000000 - (monotonic_ns() - started)
+            if limit <= 0 {
+                // The time is up, with nothing ready: each revents is 0.
+                return 1
+            }
+        }
+        if len(live) > 1 and (limit < 0 or limit > POLL_TURN_NS) {
+            limit = POLL_TURN_NS
+        }
+        let i = live[turn % len(live)]
+        turn += 1
+        mut filter = -2
+        if i < reads {
+            filter = -1
+        }
+        let waited = kod_wait_event(unsafe.c_int(unsafe.load32(fds + 8 * i)), filter, limit)
+        if waited == 0 or waited == 2 {
+            return waited
+        }
+        // Ready, out of time, or closed by another task: all are looked at again.
+    }
+    return 1
+}
+
+// How long `poll` waits for one of several descriptors before it looks at
+// the others again (_poll_giving_way).
+let POLL_TURN_NS: int64 = 5000000
+
 func poll(read: [Fd], write: [Fd] = [], timeout: Duration? = none) -> Ready or Error {
     let count = len(read) + len(write)
     // C's struct pollfd: an int fd, then the short events and the short
@@ -477,9 +527,14 @@ func poll(read: [Fd], write: [Fd] = [], timeout: Duration? = none) -> Ready or E
             ms = 0
         }
     }
+    let waited = _poll_giving_way(fds, :count, reads: len(read), :ms)
+    if waited == 2 {
+        unsafe.free(fds)
+        throw os_error("poll", errno: 89)
+    }
     // An interrupted wait resumes with the time that is left.
     let started = monotonic_ns()
-    for true {
+    for waited == 0 {
         mut wait_ms = -1
         if ms >= 0 {
             wait_ms = ms - (monotonic_ns() - started) / 1000000
