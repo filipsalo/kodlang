@@ -73,7 +73,7 @@ max("pear", "apple")       // "pear"
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `kod_str_to_bytes` | `(str) -> bytes` | The same bytes, typed `bytes`; nothing is copied. |
-| `kod_bytes_to_str` | `(bytes) -> str` | The same bytes, typed `str`; nothing is copied. |
+| `kod_bytes_to_str` | `(bytes) -> str` | The same bytes, typed `str`; nothing is copied. `str(b)` is the same. |
 | `kod_bytes_from_array` | `([int64]) -> bytes` | One byte per element, from its low 8 bits. |
 | `kod_bytes_le64` | `(bytes, int64) -> int64` | The 8 bytes from `at` as one `int64`, the first byte lowest (little-endian). An `at` below 0, or fewer than 8 bytes left, panics with the index of the first missing byte. |
 

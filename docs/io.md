@@ -99,6 +99,7 @@ interface Reader {
     func read(self, anon max: int64) -> bytes or Error
 
     func read_all(self) -> bytes or Error { ... }
+    func read_text(self) -> str or Error { ... }
     func read_exact(self, anon n: int64) -> bytes or Error { ... }
     func copy_to(self, anon to: Writer) -> int64 or Error { ... }
 }
@@ -125,6 +126,7 @@ interface:
 | Method | Meaning |
 |--------|---------|
 | `r.read_all()` | read until the end of the stream; `bytes or Error` |
+| `r.read_text()` | `read_all` as a `str`, its bytes as they are (`str(data)` turns any `bytes` into a `str` the same way); `str or Error` |
 | `r.read_exact(n)` | exactly `n` bytes, or an `UnexpectedEof` error; `bytes or Error` |
 | `r.copy_to(w)` | write everything until the end of the stream to the `Writer` `w`, a piece at a time; how many bytes that was; `int64 or Error` |
 | `w.write_all(data)` | write every byte, repeating `write` as needed; a `write` that accepts 0 bytes of a non-empty `data` is an `Other` error (`write returned 0`); `none or Error` |
@@ -170,7 +172,24 @@ A `BufReader` doesn't close its inner stream.
 
 ## Files and descriptors
 
-`Fd` is a file descriptor and implements both `Reader` and `Writer`:
+`Fd` is a file descriptor and implements both `Reader` and `Writer`.
+`io.stdin()`, `io.stdout()` and `io.stderr()` are descriptors 0, 1 and 2, the
+same as `posix`'s, so standard input is a `Reader` like any file:
+
+```kod
+import "io"
+
+func main() -> none or Error {
+    let text = try io.stdin().read_text()     // all of it, to the end
+    print(len(text.lines()))
+}
+```
+
+`print` and `io.write_stdout` go through C's stdout buffer, written out at
+each newline on a terminal, when it is full on a pipe or a file, and at the
+end of the program or `io.flush_stdout()`; `io.stdout().write_str(s)` writes
+at once. Mixing the two on one stream, call `io.flush_stdout()` before writing
+through the descriptor.
 
 | Function | Meaning |
 |----------|---------|
