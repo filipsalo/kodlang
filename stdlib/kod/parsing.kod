@@ -593,6 +593,18 @@ type Parser = shared struct {
     arm_broken: bool = false
     binding_names: [str] = []
     binding_starts: [int64] = []
+    // For the LSP's references (`record_refs`): where the name of each `let`
+    // and `for` starts, by statement; where each pattern's bindings start,
+    // -1 for a hidden one; the binding tokens a statement has claimed; the
+    // starts of the statements being parsed; and, once the Renamer has run,
+    // the start of the binding each local's use or declaration refers to, by
+    // the start of that use or declaration.
+    record_refs: bool = false
+    stmt_name_starts: Map[int64, int64] = Map[int64, int64]()
+    pattern_binding_starts: Map[int64, [int64]] = Map[int64, [int64]]()
+    claimed_starts: Map[int64, bool] = Map[int64, bool]()
+    stmt_open: [int64] = []
+    local_refs: Map[int64, int64] = Map[int64, int64]()
     // The guard the statement just parsed set up (see fold_guards): the match
     // arm the rest of its block goes in, that arm's pattern, and the name it narrows.
     guard_arm: int64 = -1
@@ -874,7 +886,35 @@ type Parser = shared struct {
     func alloc_stmt(self, anon s: ast.Stmt) -> int64 {
         mut id: int64 = len(self.stmts)
         self.stmts += [s]
+        if self.record_refs {
+            match s {
+                .Let(name, _typ, _value, _mutable) -> self.claim_name(id, :name)
+                .ForEach(name, _iter, _body) -> self.claim_name(id, :name)
+                else none
+            }
+        }
         return id
+    }
+
+    // Notes where the name the statement `stmt_id` binds starts: the latest
+    // binding token of `name` in the statement being parsed that no statement
+    // has claimed. Inner statements end first and come later, so each claims
+    // its own; a hidden name matches no token.
+    func claim_name(self, anon stmt_id: int64, name: str) -> none {
+        mut from = 0
+        if len(self.stmt_open) > 0 {
+            from = self.stmt_open[len(self.stmt_open) - 1]
+        }
+        mut i = len(self.binding_names) - 1
+        for i >= 0 and self.binding_starts[i] >= from {
+            let start = self.binding_starts[i]
+            if self.binding_names[i] == name and not self.claimed_starts.contains(start) {
+                self.claimed_starts[start] = true
+                self.stmt_name_starts[stmt_id] = start
+                return
+            }
+            i -= 1
+        }
     }
 
     func alloc_type(self, anon tok: ast.TypeExpr, span: ast.Span, qual: str = "") -> int64 {
@@ -1103,7 +1143,9 @@ type Parser = shared struct {
         // is the binding. With only one identifier, label and binding
         // are the same name.
         mut name: str = first
+        mut name_start = first_start
         if self.at(.Identifier) {
+            name_start = self.peek().start
             name = self.binding_identifier()
         } else if first != "self" {
             self.binding_names += [first]
@@ -1125,7 +1167,7 @@ type Parser = shared struct {
         if self.try_consume(.Equal) {
             default_expr = self.parse_expr()
         }
-        return ast.Param(:label, :name, :typ, :anonymous, :span, :mutable, :default_expr)
+        return ast.Param(:label, :name, :typ, :anonymous, :span, :mutable, :default_expr, :name_start)
     }
 
     func parse_param_list(self, allow_variadic: bool = false) -> [ast.Param] {
@@ -2020,6 +2062,17 @@ type Parser = shared struct {
     }
 
     func with_all_subs(self, anon pat: int64, items: [ast.SubPattern]) -> int64 {
+        if self.record_refs {
+            mut starts: [int64] = []
+            for item in items {
+                if item.pattern < 0 and item.type_id > 0 {
+                    starts += [self.type_spans[item.type_id].start]
+                } else {
+                    starts += [-1]
+                }
+            }
+            self.pattern_binding_starts[pat] = starts
+        }
         mut subs: [ast.SubPattern] = []
         for i, item in items {
             if item.pattern >= 0 {
@@ -3867,6 +3920,17 @@ type Parser = shared struct {
     }
 
     func parse_stmt(self) -> int64 {
+        if not self.record_refs {
+            return self.parse_stmt_now()
+        }
+        self.skip_newlines()
+        self.stmt_open += [self.peek().start]
+        let id = self.parse_stmt_now()
+        self.stmt_open = self.stmt_open[0..len(self.stmt_open) - 1]
+        return id
+    }
+
+    func parse_stmt_now(self) -> int64 {
         self.skip_newlines()
 
         // let declaration (with optional refutable-pattern form)
@@ -5166,6 +5230,8 @@ type Renamer = shared struct {
     live_lets: int64 = 0
     // For each binding in force, the literal of the local function it names, or -1.
     fn_decls: [int64] = []
+    // For each binding in force, where its name starts, -1 when unknown.
+    starts: [int64] = []
 
     func run(self, anon decls: [ast.Decl]) -> none {
         // Last first: a literal's id is below the function it's in, so it's walked in place.
@@ -5184,7 +5250,7 @@ type Renamer = shared struct {
             self.expr_binds = fd.expr_binds
             self.depth = 1
             for param in fd.params {
-                self.bind(param.name)
+                self.bind(param.name, at: param.name_start)
             }
             self.depth = 0
             self.block(fd.body)
@@ -5265,7 +5331,7 @@ type Renamer = shared struct {
         self.lit_marks += [mark]
         self.depth += 1
         for param in fd.params {
-            param.name = self.bind(param.name)
+            param.name = self.bind(param.name, at: param.name_start)
         }
         // A local function's own name, which its prologue binds.
         if fd.local_func {
@@ -5326,7 +5392,7 @@ type Renamer = shared struct {
     }
 
     // The name a binding of `name` at this depth gets.
-    func bind(self, anon name: str, mutable: bool = false) -> str {
+    func bind(self, anon name: str, mutable: bool = false, at: int64 = -1) -> str {
         if len(name) == 0 {
             return name
         }
@@ -5353,6 +5419,7 @@ type Renamer = shared struct {
             self.caps[self.top] = false
             self.parents[self.top] = -1
             self.fn_decls[self.top] = -1
+            self.starts[self.top] = at
         } else {
             self.names += [name]
             self.keys += [key]
@@ -5364,6 +5431,10 @@ type Renamer = shared struct {
             self.caps += [false]
             self.parents += [-1]
             self.fn_decls += [-1]
+            self.starts += [at]
+        }
+        if at >= 0 and self.p.record_refs {
+            self.p.local_refs[at] = at
         }
         if mutable {
             self.live_muts += 1
@@ -5404,12 +5475,17 @@ type Renamer = shared struct {
         self.end_scope(mark)
     }
 
-    // The names `names` bind as, or [] when each keeps its own.
-    func bind_all(self, anon names: [str]) -> [str] {
+    // The names `names` bind as, or [] when each keeps its own; `starts` are
+    // where they are, when known.
+    func bind_all(self, anon names: [str], starts: [int64] = []) -> [str] {
         mut keys: [str] = []
         mut changed = false
-        for name in names {
-            let key = self.bind(name)
+        for i, name in names {
+            mut at = -1
+            if i < len(starts) {
+                at = starts[i]
+            }
+            let key = self.bind(name, :at)
             if key != name {
                 changed = true
             }
@@ -5423,33 +5499,38 @@ type Renamer = shared struct {
     }
 
     func bind_pattern(self, anon pattern_id: int64) -> none {
+        let starts = self.p.pattern_binding_starts.get(pattern_id)? or []
+        mut first = -1
+        if len(starts) > 0 {
+            first = starts[0]
+        }
         match self.p.patterns[pattern_id] {
             .SomePat(binding) -> {
-                let key = self.bind(binding)
+                let key = self.bind(binding, at: first)
                 if key != binding {
                     self.p.patterns[pattern_id] = ast.Pattern.SomePat(binding: key)
                 }
             }
             .OkPat(binding) -> {
-                let key = self.bind(binding)
+                let key = self.bind(binding, at: first)
                 if key != binding {
                     self.p.patterns[pattern_id] = ast.Pattern.OkPat(binding: key)
                 }
             }
             .ErrPat(binding) -> {
-                let key = self.bind(binding)
+                let key = self.bind(binding, at: first)
                 if key != binding {
                     self.p.patterns[pattern_id] = ast.Pattern.ErrPat(binding: key)
                 }
             }
             .EnumPat(enum_name, variant_name, bindings) -> {
-                let keys = self.bind_all(bindings)
+                let keys = self.bind_all(bindings, :starts)
                 if len(keys) > 0 {
                     self.p.patterns[pattern_id] = ast.Pattern.EnumPat(:enum_name, :variant_name, bindings: keys)
                 }
             }
             .ImplicitEnumPat(variant_name, bindings) -> {
-                let keys = self.bind_all(bindings)
+                let keys = self.bind_all(bindings, :starts)
                 if len(keys) > 0 {
                     self.p.patterns[pattern_id] = ast.Pattern.ImplicitEnumPat(:variant_name, bindings: keys)
                 }
@@ -5494,7 +5575,7 @@ type Renamer = shared struct {
                     self.lets[prev] = -1
                     self.live_lets -= 1
                 }
-                let key = self.bind(name, mutable: mutable and self.expr_binds)
+                let key = self.bind(name, mutable: mutable and self.expr_binds, at: self.p.stmt_name_starts.get(stmt_id)? or -1)
                 if key != name {
                     self.p.stmts[stmt_id] = ast.Stmt.Let(name: key, :typ, :value, :mutable)
                 }
@@ -5539,7 +5620,7 @@ type Renamer = shared struct {
                 self.expr(iter)
                 let mark = self.top
                 self.depth += 1
-                let key = self.bind(name)
+                let key = self.bind(name, at: self.p.stmt_name_starts.get(stmt_id)? or -1)
                 if key != name {
                     self.p.stmts[stmt_id] = ast.Stmt.ForEach(name: key, :iter, :body)
                 }
@@ -5576,6 +5657,12 @@ type Renamer = shared struct {
     }
 
     func read(self, anon expr_id: int64, name: str) -> none {
+        if self.p.record_refs {
+            let j = self.find(name)
+            if j >= 0 and self.starts[j] >= 0 {
+                self.p.local_refs[self.p.expr_spans[expr_id].start] = self.starts[j]
+            }
+        }
         if self.renamed == 0 and len(self.lit_marks) == 0 and self.live_muts == 0 and self.live_lets == 0 {
             return
         }
@@ -5609,7 +5696,7 @@ type Renamer = shared struct {
     }
 
     func expr(self, anon expr_id: int64) -> none {
-        if expr_id == 0 or (self.renamed == 0 and not self.expr_binds and self.live_lets == 0) {
+        if expr_id == 0 or (self.renamed == 0 and not self.expr_binds and self.live_lets == 0 and not self.p.record_refs) {
             return
         }
         match self.p.exprs[expr_id] {

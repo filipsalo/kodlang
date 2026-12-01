@@ -14,6 +14,7 @@ import "json"
 import "libc"
 import "posix"
 import "process"
+import "sort"
 import "time"
 
 let SERVER: str = "build/apps/lsp/lsp"
@@ -1934,4 +1935,85 @@ test "workspace symbols find the project's declarations by name" {
             fail(f"no {want} in {all}")
         }
     }
+}
+
+// ── Highlights, references, rename ────────────────────────────────────────────
+
+func scoped_source() -> str {
+    return lines([
+        "func total(anon xs: [int64], limit: int64) -> int64 {",
+        "    mut sum = 0",
+        "    for x in xs {",
+        "        if x > limit {",
+        "            let sum = x * 2",
+        "            print(f\"{sum}\")",
+        "        }",
+        "        sum += x",
+        "    }",
+        "    let first: int64? = xs.get(0)",
+        "    match first {",
+        "        Some(v) -> sum += v",
+        "        none -> {}",
+        "    }",
+        "    let add = func(n: int64) -> int64 { return n + sum }",
+        "    return add(limit)",
+        "}",
+    ])
+}
+
+// The ranges a document highlight at `line`, `character` gives, as
+// `line:start-end`, in order.
+func highlights_at(anon source: str, line: int64, character: int64) -> [str] {
+    let got = ask_with(source, method: "textDocument/documentHighlight", params: obj(["position"], [position(line, character)]))
+    mut out: [str] = []
+    for h in items(got) {
+        let r = h.get("range")
+        let l = r.get("start").get("line").as_int()? or -1
+        let a = r.get("start").get("character").as_int()? or -1
+        let b = r.get("end").get("character").as_int()? or -1
+        out += [f"{l}:{a}-{b}"]
+    }
+    return sort.sorted(out)
+}
+
+test "highlights find a local's declaration and uses, not one that hides it" {
+    let source = scoped_source()
+    let outer = ["1:8-11", "11:19-22", "14:51-54", "7:8-11"]
+    assert highlights_at(source, line: 1, character: 9) == sort.sorted(outer)
+    assert highlights_at(source, line: 7, character: 9) == sort.sorted(outer)
+    // The inner `sum` is another binding.
+    assert highlights_at(source, line: 5, character: 22) == ["4:16-19", "5:21-24"]
+    // A parameter, a `for` variable, a pattern's binding, a closure's parameter.
+    assert highlights_at(source, line: 3, character: 16) == ["0:29-34", "15:15-20", "3:15-20"]
+    assert highlights_at(source, line: 2, character: 8) == ["2:8-9", "3:11-12", "4:22-23", "7:15-16"]
+    assert highlights_at(source, line: 11, character: 13) == ["11:13-14", "11:26-27"]
+    assert highlights_at(source, line: 14, character: 47) == ["14:19-20", "14:47-48"]
+}
+
+test "references of a local, with and without its declaration" {
+    let source = scoped_source()
+    let p = obj(["position", "context"], [position(2, 8), obj(["includeDeclaration"], [json.Value.Bool(value: false)])])
+    let without = items(ask_with(source, method: "textDocument/references", params: p))
+    assert len(without) == 3
+    let q = obj(["position", "context"], [position(2, 8), obj(["includeDeclaration"], [json.Value.Bool(value: true)])])
+    let with = items(ask_with(source, method: "textDocument/references", params: q))
+    assert len(with) == 4
+    if len(with) > 0 {
+        assert text(with[0].get("uri")) == "file:///tmp/extras.kod"
+    }
+}
+
+test "rename changes a local everywhere it is used" {
+    let source = scoped_source()
+    let edit = ask_with(source, method: "textDocument/rename", params: obj(["position", "newName"], [position(1, 9), jstr("acc")]))
+    let edits = items(edit.get("changes").get("file:///tmp/extras.kod"))
+    assert len(edits) == 4
+    for e in edits {
+        assert text(e.get("newText")) == "acc"
+    }
+    // Not to a keyword or a non-name.
+    let bad = drive([initialize(), did_open("file:///tmp/extras.kod", text: source), request(2, "textDocument/rename", params: obj(["textDocument", "position", "newName"], [obj(["uri"], [jstr("file:///tmp/extras.kod")]), position(1, 9), jstr("for")])), shutdown(3), exit_message()])
+    assert not response(bad, 2).get("error").is_null()
+    let prepared = ask_with(source, method: "textDocument/prepareRename", params: obj(["position"], [position(1, 9)]))
+    assert same(prepared.get("start"), position(1, 8))
 }

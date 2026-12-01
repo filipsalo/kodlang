@@ -39,6 +39,9 @@ mut publish_pending: bool = false
 mut cached_cg: codegen.Codegen? = none
 mut cached_uri: str = ""
 mut cached_text: str = ""
+// The locals of that compile: for the start of each local's declaration or
+// use, the start of the declaration it refers to.
+mut cached_refs: Map[int64, int64] = Map[int64, int64]()
 
 // The text of the document at `uri`, "" when it isn't open.
 func doc_text(anon uri: str) -> str {
@@ -127,6 +130,14 @@ func main() -> int64 {
                     handle_signature_help(:id_val, params: req.get("params"))
                 } else if method == "textDocument/codeAction" {
                     handle_code_action(:id_val, params: req.get("params"))
+                } else if method == "textDocument/documentHighlight" {
+                    handle_highlight(:id_val, params: req.get("params"))
+                } else if method == "textDocument/references" {
+                    handle_references(:id_val, params: req.get("params"))
+                } else if method == "textDocument/prepareRename" {
+                    handle_prepare_rename(:id_val, params: req.get("params"))
+                } else if method == "textDocument/rename" {
+                    handle_rename(:id_val, params: req.get("params"))
                 } else if method == "workspace/symbol" {
                     handle_workspace_symbol(:id_val, params: req.get("params"))
                 } else if has_id {
@@ -202,7 +213,9 @@ func compile_buffer(uri: str, text: str) -> codegen.Codegen {
     let lxr: lexing.Lexer = lexing.Lexer(source: text, pos: 0, start: 0)
     let tokens: [lexing.Token] = lxr.lex()
     let p: parsing.Parser = parsing.make_parser(tokens, path: entry_path, source: text)
+    p.record_refs = true
     let module: ast.Module = p.parse_module()
+    cached_refs = p.local_refs
     return build.compile_program(entry_parser: p, entry_module: module, :entry_path, dry_run: true, record_kinds: true)
 }
 
@@ -1297,8 +1310,8 @@ func write_initialize_response(id_val: json.Value) -> none {
     let comp_vals: [json.Value] = [json.Value.Array(items: trigger_chars)]
     let comp_provider: json.Value = json.Value.Object(keys: comp_keys, values: comp_vals)
     let sig_provider = json.Value.Object(keys: ["triggerCharacters", "retriggerCharacters"], values: [json.array_of([json.str_value("(")]), json.array_of([json.str_value(",")])])
-    let sync_keys: [str] = ["textDocumentSync", "definitionProvider", "hoverProvider", "completionProvider", "documentFormattingProvider", "inlayHintProvider", "signatureHelpProvider", "codeActionProvider", "workspaceSymbolProvider"]
-    let sync_vals: [json.Value] = [json.Value.Number(value: 1), json.Value.Bool(value: true), json.Value.Bool(value: true), comp_provider, json.Value.Bool(value: true), json.Value.Bool(value: true), sig_provider, json.Value.Bool(value: true), json.Value.Bool(value: true)]
+    let sync_keys: [str] = ["textDocumentSync", "definitionProvider", "hoverProvider", "completionProvider", "documentFormattingProvider", "inlayHintProvider", "signatureHelpProvider", "codeActionProvider", "workspaceSymbolProvider", "documentHighlightProvider", "referencesProvider", "renameProvider"]
+    let sync_vals: [json.Value] = [json.Value.Number(value: 1), json.Value.Bool(value: true), json.Value.Bool(value: true), comp_provider, json.Value.Bool(value: true), json.Value.Bool(value: true), sig_provider, json.Value.Bool(value: true), json.Value.Bool(value: true), json.Value.Bool(value: true), json.Value.Bool(value: true), json.Value.Object(keys: ["prepareProvider"], values: [json.Value.Bool(value: true)])]
     let caps: json.Value = json.Value.Object(keys: sync_keys, values: sync_vals)
     let info_keys: [str] = ["name", "version"]
     let info_vals: [json.Value] = [json.Value.Str(value: "kod-lsp"), json.Value.Str(value: "0.1")]
@@ -1851,4 +1864,135 @@ func handle_workspace_symbol(id_val: json.Value, params: json.Value) -> none {
         }
     }
     write_response(:id_val, result: json.array_of(found))
+}
+
+// ── Highlights, references, rename ────────────────────────────────────────────
+
+// The binding of the local at the cursor: its name, where its declaration
+// starts, and where it and each use of it start, in order.
+type LocalUses = struct {
+    name: str
+    declaration: int64
+    starts: [int64]
+}
+
+// The local the position in `params` is on, none when it isn't on one.
+func local_at(anon params: json.Value) -> LocalUses? {
+    let uri = str_or_empty(params.get("textDocument").get("uri"))
+    let text = doc_text(uri)
+    if len(text) == 0 {
+        return none
+    }
+    let pos = params.get("position")
+    let offset = position_to_offset(source: text, line: number_or_zero(pos.get("line")), character: number_or_zero(pos.get("character")))
+    let word = word_at_offset(source: text, :offset)
+    if len(word) == 0 {
+        return none
+    }
+    mut start = offset
+    for start > 0 and is_ident_char(text[start - 1]) {
+        start -= 1
+    }
+    let _cg = compile_or_cached(:uri)
+    let Some(declaration) = cached_refs.get(start) else {
+        return none
+    }
+    mut starts: [int64] = []
+    for at, target in cached_refs {
+        if target == declaration {
+            starts += [at]
+        }
+    }
+    return LocalUses(name: word, :declaration, starts: sort.sorted(starts))
+}
+
+// The range of the name `name` at byte `start` of the open document `uri`.
+func name_range(anon uri: str, start: int64, name: str) -> json.Value {
+    let text = doc_text(uri)
+    let (line, character) = offset_position(text, offset: start)
+    return json.Value.Object(keys: ["start", "end"], values: [position_value(:line, :character), position_value(:line, character: character + len(name))])
+}
+
+func handle_highlight(id_val: json.Value, params: json.Value) -> none {
+    let uri = str_or_empty(params.get("textDocument").get("uri"))
+    mut found: [json.Value] = []
+    if local_at(params) is LocalUses(uses) {
+        for at in uses.starts {
+            // 3 a write (the declaration), 2 a read.
+            mut kind = 2
+            if at == uses.declaration {
+                kind = 3
+            }
+            found += [json.Value.Object(keys: ["range", "kind"], values: [name_range(uri, start: at, name: uses.name), json.int_value(kind)])]
+        }
+    }
+    write_response(:id_val, result: json.array_of(found))
+}
+
+func handle_references(id_val: json.Value, params: json.Value) -> none {
+    let uri = str_or_empty(params.get("textDocument").get("uri"))
+    let with_declaration = params.get("context").get("includeDeclaration").as_bool()? or true
+    mut found: [json.Value] = []
+    if local_at(params) is LocalUses(uses) {
+        for at in uses.starts {
+            if at != uses.declaration or with_declaration {
+                found += [json.Value.Object(keys: ["uri", "range"], values: [json.str_value(uri), name_range(uri, start: at, name: uses.name)])]
+            }
+        }
+    }
+    write_response(:id_val, result: json.array_of(found))
+}
+
+// The range of the local's name at the cursor, or null where rename can't go.
+func handle_prepare_rename(id_val: json.Value, params: json.Value) -> none {
+    let uri = str_or_empty(params.get("textDocument").get("uri"))
+    let text = doc_text(uri)
+    let Some(uses) = local_at(params) else {
+        write_response(:id_val, result: json.Value.Null)
+        return
+    }
+    let pos = params.get("position")
+    mut at = position_to_offset(source: text, line: number_or_zero(pos.get("line")), character: number_or_zero(pos.get("character")))
+    for at > 0 and is_ident_char(text[at - 1]) {
+        at -= 1
+    }
+    write_response(:id_val, result: name_range(uri, start: at, name: uses.name))
+}
+
+// Whether `name` can name a local: an identifier that isn't a keyword.
+func is_local_name(anon name: str) -> bool {
+    if len(name) == 0 or (name[0] >= '0' and name[0] <= '9') {
+        return false
+    }
+    for i in 0..len(name) {
+        if not is_ident_char(name[i]) {
+            return false
+        }
+    }
+    return lexing.keyword_kind(name) is none
+}
+
+func handle_rename(id_val: json.Value, params: json.Value) -> none {
+    let uri = str_or_empty(params.get("textDocument").get("uri"))
+    let new_name = str_or_empty(params.get("newName"))
+    if not is_local_name(new_name) {
+        write_error(:id_val, code: -32602, message: f"`{new_name}` isn't a name a local can have")
+        return
+    }
+    let Some(uses) = local_at(params) else {
+        write_error(:id_val, code: -32602, message: "rename works on a local: a let, mut, for variable, parameter or pattern's name")
+        return
+    }
+    mut edits: [json.Value] = []
+    for at in uses.starts {
+        edits += [json.Value.Object(keys: ["range", "newText"], values: [name_range(uri, start: at, name: uses.name), json.str_value(new_name)])]
+    }
+    let changes = json.Value.Object(keys: [uri], values: [json.array_of(edits)])
+    write_response(:id_val, result: json.Value.Object(keys: ["changes"], values: [changes]))
+}
+
+func write_error(id_val: json.Value, code: int64, message: str) -> none {
+    let err = json.Value.Object(keys: ["code", "message"], values: [json.int_value(code), json.str_value(message)])
+    let body = json.Value.Object(keys: ["jsonrpc", "id", "error"], values: [json.str_value("2.0"), id_val, err])
+    jsonrpc.write_message(body.emit())
 }

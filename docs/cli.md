@@ -167,6 +167,11 @@ it. From that it gives:
   variant's field names, `none`, `Err(e)`, ...), before its closing `}`, with
   `{}` as the body in a `match` statement and `panic("not done")` in a `match`
   that gives a value.
+- **Highlights, references and rename** of a local: a `let`, `mut`, `for`
+  variable, parameter or name a pattern binds. Its declaration and every
+  use of that binding in the file, not of another of the same name that
+  hides it or that it hides; rename refuses a name that isn't an
+  identifier or is a keyword.
 - **Symbols across the project**: the functions, methods, types, enum
   variants and module-level `let`s and `mut`s of every `.kod` file in the
   editor's folder, by name (the letters typed, in order, in any case). When
