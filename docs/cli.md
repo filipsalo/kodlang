@@ -145,8 +145,21 @@ stdout is the server's.
 
 The server compiles each open file as `kod check` would, with the standard
 library from the checkout and the file's `import "./name"` modules from beside
-it, and answers with its errors, the type under the cursor (hover), where a
-function is declared (go to definition) and completions after `.`.
+it. From that it gives:
+
+- **Errors** as you type, a quarter of a second after the last key.
+- **Hover**: the type of a name, a declaration with its doc comment, or a
+  function's signature.
+- **Go to definition** of a function, method, type or field.
+- **Completion** after `.`, and of the file's top-level names, its imports and types.
+- **Signature help**: typing a call shows the function's parameters, with
+  the one being typed marked, by its label once one is written (`to: `) and
+  by position before that.
+- **Inlay hints**: the type of each `let` or `mut` without one written, and
+  of a `for` loop's variable, after its name (`let n: int64 = len(xs)`). A
+  tuple's names (`let (a, b) = ...`) get none.
+- **Formatting**: the file as `kod fmt` would write it; a file with a syntax
+  error is left as it is.
 
 ## Build outputs
 

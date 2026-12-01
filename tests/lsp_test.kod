@@ -1653,3 +1653,158 @@ test "completion after an optional chain" {
     assert has(got, "parent")
     assert has(got, "next")
 }
+
+// ── Formatting, inlay hints, signature help ───────────────────────────────────
+
+// The response to the request `method` with `params` after opening `source`.
+func ask_with(anon source: str, method: str, params: json.Value) -> json.Value {
+    let uri = "file:///tmp/extras.kod"
+    let full = obj(["textDocument"] + params_keys(params), [obj(["uri"], [jstr(uri)])] + params_values(params))
+    let responses = drive([initialize(), did_open(uri, text: source), request(2, method, params: full), shutdown(3), exit_message()])
+    return response(responses, 2).get("result")
+}
+
+func params_keys(anon v: json.Value) -> [str] {
+    match v {
+        .Object(keys, _values) -> return keys
+        else -> {}
+    }
+    let nothing: [str] = []
+    return nothing
+}
+
+func params_values(anon v: json.Value) -> [json.Value] {
+    match v {
+        .Object(_keys, values) -> return values
+        else -> {}
+    }
+    let nothing: [json.Value] = []
+    return nothing
+}
+
+func formatted(anon source: str) -> json.Value {
+    let options = obj(["tabSize", "insertSpaces"], [jint(4), json.Value.Bool(value: true)])
+    return ask_with(source, method: "textDocument/formatting", params: obj(["options"], [options]))
+}
+
+test "formatting gives the file as kod fmt writes it" {
+    let edits = items(formatted("func main() -> int64 {\nreturn  0\n}\n"))
+    assert len(edits) == 1
+    if len(edits) == 1 {
+        assert text(edits[0].get("newText")) == "func main() -> int64 {\n    return 0\n}\n"
+        assert same(edits[0].get("range").get("start"), position(0, 0))
+        assert same(edits[0].get("range").get("end"), position(3, 0))
+    }
+}
+
+test "formatting a formatted file or one with a syntax error changes nothing" {
+    assert len(items(formatted("func main() -> int64 {\n    return 0\n}\n"))) == 0
+    assert len(items(formatted("func main() -> int64 {\nreturn (\n}\n"))) == 0
+}
+
+// Each inlay hint for `source`, as `line:character label`.
+func hints(anon source: str) -> [str] {
+    let range = obj(["start", "end"], [position(0, 0), position(1000, 0)])
+    mut out: [str] = []
+    for h in items(ask_with(source, method: "textDocument/inlayHint", params: obj(["range"], [range]))) {
+        let p = h.get("position")
+        out += [f"{p.get("line").as_int()? or -1}:{p.get("character").as_int()? or -1} {text(h.get("label"))}"]
+    }
+    return out
+}
+
+test "inlay hints give the types of bindings that don't write one" {
+    let source = lines([
+        "func main() -> int64 {",
+        "    let xs = [1, 2]",
+        "    mut s = \"\"",
+        "    let n: int64 = len(xs)",
+        "    let m = len(xs) + n",
+        "    for x in xs {",
+        "        s += f\"{x}\"",
+        "    }",
+        "    let (a, b) = (1, \"x\")",
+        "    return m",
+        "}",
+    ])
+    let got = hints(source)
+    assert got == ["1:10 : [int64]", "2:9 : str", "4:9 : int64", "5:9 : int64"]
+}
+
+// The signature help at `line`, `character` of `source`.
+func signature_at(anon source: str, line: int64, character: int64) -> json.Value {
+    return ask_with(source, method: "textDocument/signatureHelp", params: obj(["position"], [position(line, character)]))
+}
+
+func add_source(anon call: str) -> str {
+    return lines([
+        "// Adds them.",
+        "func add(anon a: int64, to b: int64) -> int64 {",
+        "    return a + b",
+        "}",
+        "func main() -> int64 {",
+        f"    return {call}",
+        "}",
+    ])
+}
+
+test "signature help shows the parameters and the one being typed" {
+    let first = signature_at(add_source("add("), line: 5, character: 15)
+    let sigs = items(first.get("signatures"))
+    assert len(sigs) == 1
+    if len(sigs) == 1 {
+        let label = text(sigs[0].get("label"))
+        assert label.contains("add(anon a: int64, to: int64)")
+        let params = items(sigs[0].get("parameters"))
+        assert len(params) == 2
+        if len(params) == 2 {
+            let span = items(params[1].get("label"))
+            let start = span[0].as_int()? or 0
+            let end = span[1].as_int()? or 0
+            assert label[start..end] == "to: int64"
+        }
+    }
+    assert same(first.get("activeParameter"), jint(0))
+    let second = signature_at(add_source("add(1, "), line: 5, character: 18)
+    assert same(second.get("activeParameter"), jint(1))
+    // A label picks its parameter wherever it is.
+    let labeled = signature_at(add_source("add(to: "), line: 5, character: 19)
+    assert same(labeled.get("activeParameter"), jint(1))
+    // Inside a nested call's closed parentheses, the outer call's.
+    let nested = signature_at(add_source("add(add(1, to: 2), "), line: 5, character: 30)
+    assert same(nested.get("activeParameter"), jint(1))
+    // Outside any call, none.
+    assert signature_at(add_source("1"), line: 5, character: 12) is .Null
+}
+
+test "signature help on a method call leaves out self" {
+    let source = lines([
+        "type Acc = struct {",
+        "    total: int64",
+        "    func add(self, anon n: int64, times: int64) -> int64 {",
+        "        return self.total + n * times",
+        "    }",
+        "}",
+        "func main() -> int64 {",
+        "    let a = Acc(total: 0)",
+        "    return a.add(1, ",
+        "}",
+    ])
+    let help = signature_at(source, line: 8, character: 20)
+    assert same(help.get("activeParameter"), jint(1))
+    let sigs = items(help.get("signatures"))
+    if len(sigs) == 1 {
+        assert len(items(sigs[0].get("parameters"))) == 2
+    }
+}
+
+test "hover on a let shows the binding's type" {
+    let source = lines([
+        "func main() -> int64 {",
+        "    let n = len([1, 2])",
+        "    return n",
+        "}",
+    ])
+    let h = hover_and_diagnostics(source, line: 1, character: 8)
+    assert hover_text(h).contains("n: int64")
+}

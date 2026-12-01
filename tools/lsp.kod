@@ -16,6 +16,7 @@ import "jsonrpc"
 import "kod/ast"
 import "kod/build"
 import "kod/codegen"
+import "kod/formatting"
 import "kod/lexing"
 import "kod/parsing"
 import "libc"
@@ -113,6 +114,12 @@ func main() -> int64 {
                     handle_hover(:id_val, params: req.get("params"))
                 } else if method == "textDocument/completion" {
                     handle_completion(:id_val, params: req.get("params"))
+                } else if method == "textDocument/formatting" {
+                    handle_formatting(:id_val, params: req.get("params"))
+                } else if method == "textDocument/inlayHint" {
+                    handle_inlay_hints(:id_val, params: req.get("params"))
+                } else if method == "textDocument/signatureHelp" {
+                    handle_signature_help(:id_val, params: req.get("params"))
                 } else if has_id {
                     // Request we don't implement — reply with MethodNotFound
                     // (the spec requires *some* response for every request).
@@ -661,6 +668,33 @@ func handle_hover(id_val: json.Value, params: json.Value) -> none {
         write_hover_response(:id_val, signature: f"{word}: {cg.kind_display(kind)}", :doc)
         return none
     }
+    for b in bindings(text) {
+        if b.name_start == word_start and cg.recorded_bindings.get(b.value_start) is Some(kind) {
+            write_hover_response(:id_val, signature: f"{word}: {cg.kind_display(kind)}", :doc)
+            return none
+        }
+    }
+    let found = describe(:cg, :text, :offset, :word_start, :word)
+    if len(found.signature) == 0 {
+        write_response(:id_val, result: json.Value.Null)
+        return none
+    }
+    write_hover_response(:id_val, signature: found.signature, doc: found.doc)
+}
+
+// A function's or method's signature and doc comment; "" for none.
+type Described = struct {
+    signature: str
+    doc: str
+}
+
+// What the name `word` at `word_start` (the cursor at `offset`) in `text`
+// calls: a method of its receiver's type, a function of the buffer or an
+// import, a type, or the first method of that name of any struct, enum or
+// interface.
+func describe(cg: codegen.Codegen, text: str, offset: int64, word_start: int64, word: str) -> Described {
+    mut signature: str = ""
+    mut doc: str = ""
     // A method of the receiver's struct, when its type is known.
     if word_start > 0 and text[word_start - 1] == '.' {
         let owner = receiver_struct(:cg, source: text, dot: word_start - 1)
@@ -672,8 +706,7 @@ func handle_hover(id_val: json.Value, params: json.Value) -> none {
                 }
             }
             if len(signature) > 0 {
-                write_hover_response(:id_val, :signature, :doc)
-                return none
+                return Described(:signature, :doc)
             }
         }
     }
@@ -760,11 +793,7 @@ func handle_hover(id_val: json.Value, params: json.Value) -> none {
             }
         }
     }
-    if len(signature) == 0 {
-        write_response(:id_val, result: json.Value.Null)
-        return none
-    }
-    write_hover_response(:id_val, :signature, :doc)
+    return Described(:signature, :doc)
 }
 
 // LSP `CompletionItemKind` values we use. The spec defines a larger
@@ -1258,8 +1287,9 @@ func write_initialize_response(id_val: json.Value) -> none {
     let comp_keys: [str] = ["triggerCharacters"]
     let comp_vals: [json.Value] = [json.Value.Array(items: trigger_chars)]
     let comp_provider: json.Value = json.Value.Object(keys: comp_keys, values: comp_vals)
-    let sync_keys: [str] = ["textDocumentSync", "definitionProvider", "hoverProvider", "completionProvider"]
-    let sync_vals: [json.Value] = [json.Value.Number(value: 1), json.Value.Bool(value: true), json.Value.Bool(value: true), comp_provider]
+    let sig_provider = json.Value.Object(keys: ["triggerCharacters", "retriggerCharacters"], values: [json.array_of([json.str_value("(")]), json.array_of([json.str_value(",")])])
+    let sync_keys: [str] = ["textDocumentSync", "definitionProvider", "hoverProvider", "completionProvider", "documentFormattingProvider", "inlayHintProvider", "signatureHelpProvider"]
+    let sync_vals: [json.Value] = [json.Value.Number(value: 1), json.Value.Bool(value: true), json.Value.Bool(value: true), comp_provider, json.Value.Bool(value: true), json.Value.Bool(value: true), sig_provider]
     let caps: json.Value = json.Value.Object(keys: sync_keys, values: sync_vals)
     let info_keys: [str] = ["name", "version"]
     let info_vals: [json.Value] = [json.Value.Str(value: "kod-lsp"), json.Value.Str(value: "0.1")]
@@ -1300,4 +1330,217 @@ func write_notification(method: str, params: json.Value) -> none {
 
 func str_or_empty(anon v: json.Value) -> str {
     return v.as_str()? or ""
+}
+
+// ── Formatting, inlay hints, signature help ──────────────────────────────────
+
+// The document as `kod fmt` would write it: one edit replacing all of it, or
+// none when it is formatted already or has a syntax error.
+func handle_formatting(id_val: json.Value, params: json.Value) -> none {
+    let uri = str_or_empty(params.get("textDocument").get("uri"))
+    let text = doc_text(uri)
+    let nothing: [json.Value] = []
+    let Ok(formatted) = formatting.format(text, path: uri_to_path(uri)) else {
+        write_response(:id_val, result: json.array_of(nothing))
+        return
+    }
+    if formatted == text {
+        write_response(:id_val, result: json.array_of(nothing))
+        return
+    }
+    let (line, character) = offset_position(text, offset: len(text))
+    let range = json.Value.Object(keys: ["start", "end"], values: [position_value(line: 0, character: 0), position_value(:line, :character)])
+    let edit = json.Value.Object(keys: ["range", "newText"], values: [range, json.str_value(formatted)])
+    write_response(:id_val, result: json.array_of([edit]))
+}
+
+// The line and character of byte `offset` in `source`.
+func offset_position(anon source: str, offset: int64) -> (int64, int64) {
+    mut line = 0
+    mut character = 0
+    for i in 0..offset {
+        if source[i] == '\n' {
+            line += 1
+            character = 0
+        } else {
+            character += 1
+        }
+    }
+    return (line, character)
+}
+
+// A `let`, `mut` or `for` binding without a type written: where its name
+// starts and ends, and where its value (what a `for` goes over) starts.
+type Binding = struct {
+    name_start: int64
+    name_end: int64
+    value_start: int64
+}
+
+// The bindings in `source` whose type isn't written.
+func bindings(anon source: str) -> [Binding] {
+    let tokens = lexing.Lexer(:source, pos: 0, start: 0).lex()
+    mut out: [Binding] = []
+    for i, t in tokens {
+        if i + 3 >= len(tokens) or tokens[i + 1].kind != .Identifier {
+            continue
+        }
+        let follows_let = (t.kind is .KwLet or t.kind is .KwMut) and tokens[i + 2].kind is .Equal
+        let follows_for = t.kind is .KwFor and tokens[i + 2].kind is .KwIn
+        if follows_let or follows_for {
+            out += [Binding(name_start: tokens[i + 1].start, name_end: tokens[i + 1].end, value_start: tokens[i + 3].start)]
+        }
+    }
+    return out
+}
+
+// An inlay hint `: T` after each binding whose type isn't written.
+func handle_inlay_hints(id_val: json.Value, params: json.Value) -> none {
+    let uri = str_or_empty(params.get("textDocument").get("uri"))
+    let text = doc_text(uri)
+    mut hints: [json.Value] = []
+    if len(text) > 0 {
+        let cg = compile_or_cached(:uri)
+        for b in bindings(text) {
+            if cg.recorded_bindings.get(b.value_start) is Some(kind) {
+                let (line, character) = offset_position(text, offset: b.name_end)
+                hints += [json.Value.Object(keys: ["position", "label", "kind"], values: [position_value(:line, :character), json.str_value(f": {cg.kind_display(kind)}"), json.int_value(1)])]
+            }
+        }
+    }
+    write_response(:id_val, result: json.array_of(hints))
+}
+
+// The call the cursor is in: the name called, where it starts, which
+// argument the cursor is in (from 0) and that argument's label, "" for none.
+type OpenCall = struct {
+    name: str
+    name_start: int64
+    argument: int64
+    label: str
+}
+
+// The innermost call whose `(` is open at `offset`, none when the innermost
+// open bracket isn't a call's.
+func open_call(anon source: str, offset: int64) -> OpenCall? {
+    let tokens = lexing.Lexer(source: source[..offset], pos: 0, start: 0).lex()
+    // The indexes of the brackets still open.
+    mut open: [int64] = []
+    for i, t in tokens {
+        if t.kind is .OpenParen or t.kind is .OpenBracket or t.kind is .OpenCurly {
+            open += [i]
+        } else if (t.kind is .CloseParen or t.kind is .CloseBracket or t.kind is .CloseCurly) and len(open) > 0 {
+            open = open[..len(open) - 1]
+        }
+    }
+    if len(open) == 0 {
+        return none
+    }
+    let paren = open[len(open) - 1]
+    if not (tokens[paren].kind is .OpenParen) or paren == 0 or tokens[paren - 1].kind != .Identifier {
+        return none
+    }
+    mut argument = 0
+    mut arg_start = paren + 1
+    mut depth = 0
+    for i in paren + 1..len(tokens) {
+        let k = tokens[i].kind
+        if k is .OpenParen or k is .OpenBracket or k is .OpenCurly {
+            depth += 1
+        } else if k is .CloseParen or k is .CloseBracket or k is .CloseCurly {
+            depth -= 1
+        } else if k is .Comma and depth == 0 {
+            argument += 1
+            arg_start = i + 1
+        }
+    }
+    mut label = ""
+    if arg_start + 1 < len(tokens) and tokens[arg_start].kind is .Identifier and tokens[arg_start + 1].kind is .Colon {
+        label = tokens[arg_start].value
+    } else if arg_start + 1 < len(tokens) and tokens[arg_start].kind is .Colon and tokens[arg_start + 1].kind is .Identifier {
+        label = tokens[arg_start + 1].value
+    }
+    let name = tokens[paren - 1]
+    return OpenCall(name: name.value, name_start: name.start, :argument, :label)
+}
+
+// The byte ranges of the parameters in a signature `func name(a: T, ...)`.
+func parameter_spans(anon signature: str) -> [(int64, int64)] {
+    mut out: [(int64, int64)] = []
+    let Some(open) = signature.find("(") else {
+        return out
+    }
+    mut depth = 0
+    mut start = open + 1
+    for i in open + 1..len(signature) {
+        let c = signature[i]
+        if c == '(' or c == '[' {
+            depth += 1
+        } else if (c == ')' or c == ']') and depth > 0 {
+            depth -= 1
+        } else if c == ',' and depth == 0 {
+            out += [(start, i)]
+            start = i + 2
+        } else if c == ')' {
+            if i > start {
+                out += [(start, i)]
+            }
+            return out
+        }
+    }
+    return out
+}
+
+// The label a parameter is passed with: `to` for `to: T`, "" for `anon b: T`.
+func parameter_label(anon text: str) -> str {
+    if text.starts_with("anon ") {
+        return ""
+    }
+    mut end = 0
+    for end < len(text) and is_ident_char(text[end]) {
+        end += 1
+    }
+    return text[..end]
+}
+
+// The signature of the call the cursor is in, its parameters and which one
+// is being typed: the one with the argument's label, else the argument's
+// position.
+func handle_signature_help(id_val: json.Value, params: json.Value) -> none {
+    let uri = str_or_empty(params.get("textDocument").get("uri"))
+    let text = doc_text(uri)
+    let pos = params.get("position")
+    let offset = position_to_offset(source: text, line: number_or_zero(pos.get("line")), character: number_or_zero(pos.get("character")))
+    let Some(call) = open_call(text, :offset) else {
+        write_response(:id_val, result: json.Value.Null)
+        return
+    }
+    let cg = compile_or_cached(:uri)
+    let found = describe(:cg, :text, offset: call.name_start, word_start: call.name_start, word: call.name)
+    if len(found.signature) == 0 {
+        write_response(:id_val, result: json.Value.Null)
+        return
+    }
+    mut spans = parameter_spans(found.signature)
+    // A method's receiver isn't an argument.
+    if len(spans) > 0 and found.signature[spans[0].0..spans[0].1] == "self" {
+        spans = spans[1..]
+    }
+    mut active = call.argument
+    mut parameters: [json.Value] = []
+    for i, (start, end) in spans {
+        let text_of = found.signature[start..end]
+        if len(call.label) > 0 and parameter_label(text_of) == call.label {
+            active = i
+        }
+        parameters += [json.Value.Object(keys: ["label"], values: [json.array_of([json.int_value(start), json.int_value(end)])])]
+    }
+    mut sig_keys = ["label", "parameters"]
+    mut sig_values = [json.str_value(found.signature), json.array_of(parameters)]
+    if len(found.doc) > 0 {
+        sig_keys += ["documentation"]
+        sig_values += [json.str_value(found.doc)]
+    }
+    let signature = json.Value.Object(keys: sig_keys, values: sig_values)
+    write_response(:id_val, result: json.Value.Object(keys: ["signatures", "activeSignature", "activeParameter"], values: [json.array_of([signature]), json.int_value(0), json.int_value(active)]))
 }

@@ -1635,6 +1635,9 @@ type Codegen = shared struct {
     // call, at the name called; 3 `xs[i]`, at `i`.
     record_path: str = ""
     recorded_kinds: Map[int64, TypeKind] = Map[int64, TypeKind]()
+    // And the type each `let`, `mut` and `for` binding there got, keyed by
+    // the offset of its value (for a `for`, of what it goes over).
+    recorded_bindings: Map[int64, TypeKind] = Map[int64, TypeKind]()
     // The inliner's probe of a callee's locals: collection types each `let`.
     inline_probe: bool = false
     // Frame slots that own a reference: released when the function exits.
@@ -18367,17 +18370,36 @@ type Codegen = shared struct {
         }
     }
 
+    // Whether a type is recorded now, for the LSP (see `record_kind`).
+    func recording(self, anon kind: TypeKind) -> bool {
+        if len(self.record_path) == 0 or self.p.path != self.record_path {
+            return false
+        }
+        if self.shadow_collecting > 0 or self.inline_probe or self.inline_depth > 0 or self.walking_fn != "" {
+            return false
+        }
+        if self.body_instance >= 0 or self.body_func_inst >= 0 or self.body_enum_inst >= 0 {
+            return false
+        }
+        return not self.kind_has_unknown(kind)
+    }
+
+    // The type the binding `name` just got from `value`, for the LSP.
+    func record_binding(self, anon name: str, value: int64) -> none {
+        if len(self.record_path) == 0 {
+            return
+        }
+        let kind = self.find_var_kind(name)
+        if self.recording(kind) {
+            self.recorded_bindings.set(self.p.expr_spans[value].start, kind)
+        }
+    }
+
     // An expression's type as compiling its own function sees it: not while
     // slots are reserved, a function is walked or a callee probed, nor in a
     // generic instance, whose types are its type arguments'.
     func record_kind(self, anon expr_id: int64, kind: TypeKind) -> none {
-        if self.shadow_collecting > 0 or self.inline_probe or self.inline_depth > 0 {
-            return
-        }
-        if self.body_instance >= 0 or self.body_func_inst >= 0 or self.body_enum_inst >= 0 {
-            return
-        }
-        if not self.recordable(expr_id) or self.walking_fn != "" or self.p.path != self.record_path or self.kind_has_unknown(kind) {
+        if not self.recording(kind) or not self.recordable(expr_id) {
             return
         }
         mut key = -1
@@ -19137,6 +19159,7 @@ type Codegen = shared struct {
                     self.note_range_bound(name, :value)
                     self.compile_let(:name, :typ, :value, :mutable)
                     self.bind_var(name)
+                    self.record_binding(name, :value)
                 }
             }
             .Assign(lhs, rhs) -> self.compile_update(lhs, :rhs, op: none)
@@ -23983,6 +24006,7 @@ type Codegen = shared struct {
             elem_kind = .KUnknown
         }
         self.update_var_kind(:name, kind: elem_kind)
+        self.record_binding(name, value: iter_id)
 
         let lbl = self.fresh("Lfe")
         let start_lbl = f"{lbl}_start"

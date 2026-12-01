@@ -84,6 +84,9 @@ highlighting, and `zed/`, an extension for [Zed](https://zed.dev) that uses
 both. To install the extension, run *zed: install dev extension* in Zed and
 pick `editors/zed`. Zed builds the grammar from this repository's committed
 `editors/tree-sitter-kod/` at the commit named in `editors/zed/extension.toml`.
+It also puts a ▶ beside each `func main` and `test` block, which runs
+`kod run` or `kod test` on the file (all its tests: `kod test` can't run one
+by name).
 
 Another editor that speaks LSP needs the command `kod lsp` for files ending
 in `.kod`.

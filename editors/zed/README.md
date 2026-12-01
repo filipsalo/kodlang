@@ -4,8 +4,11 @@ Zed extension for the Kod language:
 
 - Highlighting, bracket and indent rules and the outline, from the
   tree-sitter grammar in `../tree-sitter-kod/`.
-- Errors as you type, hover, go to definition and completion, from the
-  language server `kod lsp` (`tools/lsp.kod`).
+- Errors as you type, hover, go to definition, completion, signature help,
+  inlay hints and formatting, from the language server `kod lsp`
+  (`tools/lsp.kod`).
+- A ▶ beside `func main` and each `test` block, which runs `kod run` or
+  `kod test` on the file (`languages/kod/runnables.scm` and `tasks.json`).
 
 ## Install
 
