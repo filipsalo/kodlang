@@ -168,6 +168,12 @@ it. From that it gives:
   tuple's names (`let (a, b) = ...`) get none.
 - **Formatting**: the file as `kod fmt` would write it; a file with a syntax
   error is left as it is.
+- **Quick fixes** for the warnings: *Remove unused import* (or the unused
+  name from an `import "x" { ... }`, and the line with it when it was the
+  only one), and *Prefix with `_`* for a local that is never used. For an
+  unknown name `x` used as `x.f`, where the standard library has a module
+  `x` (`stdlib/x.kod`, or deeper, as `net/http` is `http`): *Import "x"*,
+  added among the file's other standard library imports in order.
 - **Quick fix** *Add missing arms*, on a `match` that doesn't cover every
   case: an arm for each case it lacks (`.Green`, `.Blue(level)` with the
   variant's field names, `none`, `Err(e)`, ...), before its closing `}`, with

@@ -1735,6 +1735,26 @@ func handle_code_action(id_val: json.Value, params: json.Value) -> none {
     mut actions: [json.Value] = []
     if len(text) > 0 {
         let cg = compile_or_cached(:uri)
+        if cached_parser is parsing.Parser(p) {
+            for u in unused_items(text, parser: p, locals: cached_refs) {
+                let (line, _character) = offset_position(text, offset: u.start)
+                if line >= first and line <= last {
+                    actions += [quick_fix(uri, :text, title: u.title, from: u.from, to: u.to, with: u.with)]
+                }
+            }
+        }
+        for e in cg.errors {
+            if e.path != uri_to_path(uri) or e.line - 1 < first or e.line - 1 > last or not e.message.starts_with("error: unknown name `") {
+                continue
+            }
+            let at = position_to_offset(source: text, line: e.line - 1, character: e.col - 1)
+            let name = word_at_offset(source: text, offset: at)
+            let after = at + len(name)
+            if len(name) > 0 and after < len(text) and text[after] == '.' and stdlib_module(name) is str(module) {
+                let insert = import_insert_at(text, :module)
+                actions += [quick_fix(uri, :text, title: f"Import \"{module}\"", from: insert, to: insert, with: f"import \"{module}\"\n")]
+            }
+        }
         // The subjects with missing arms, in order, once each.
         mut subjects: [int64] = []
         for arm in cg.missing_arms {
@@ -2442,11 +2462,30 @@ func unused_warning(anon text: str, start: int64, name: str, message: str) -> js
     return json.Value.Object(keys: ["range", "severity", "source", "message", "tags"], values: [range, json.int_value(2), json.str_value("kod"), json.str_value(message), json.array_of([json.int_value(1)])])
 }
 
+// A name declared or imported and never used: the warning on it and the
+// quick fix, which replaces bytes `from` to `to` with `with`.
+type Unused = struct {
+    name: str
+    start: int64
+    message: str
+    title: str
+    from: int64
+    to: int64
+    with: str
+}
+
 // Warnings for the locals `text` declares and never uses (but parameters and
 // names starting with `_`), and for its imports and imported names it never
 // uses.
 func unused_warnings(anon text: str, parser: parsing.Parser, locals: Map[int64, int64]) -> [json.Value] {
     mut out: [json.Value] = []
+    for u in unused_items(text, :parser, :locals) {
+        out += [unused_warning(text, start: u.start, name: u.name, message: u.message)]
+    }
+    return out
+}
+
+func unused_items(anon text: str, parser: parsing.Parser, locals: Map[int64, int64]) -> [Unused] {
     mut params: [int64] = []
     for fd in parser.func_decls {
         for param in fd.params {
@@ -2465,11 +2504,11 @@ func unused_warnings(anon text: str, parser: parsing.Parser, locals: Map[int64, 
             declarations += [at]
         }
     }
-    out += unused_imports(text, :parser)
+    mut out = unused_imports(text, :parser)
     for at in sort.sorted(declarations) {
         let name = word_at_offset(source: text, offset: at)
         if len(name) > 0 and not name.starts_with("_") and name != "self" {
-            out += [unused_warning(text, start: at, :name, message: f"`{name}` is never used")]
+            out += [Unused(:name, start: at, message: f"`{name}` is never used", title: f"Prefix `{name}` with `_`", from: at, to: at, with: "_")]
         }
     }
     return out
@@ -2504,55 +2543,159 @@ func used_names(anon parser: parsing.Parser) -> Map[str, bool] {
     return names
 }
 
-// Warnings for the imports `text` makes whose name, or name it brings in, the
-// parser never saw used. The imports are found in the tokens, in the order
-// of the module's import declarations; none when the two don't agree.
-func unused_imports(anon text: str, parser: parsing.Parser) -> [json.Value] {
-    mut out: [json.Value] = []
+// The imports `text` makes whose name, or name it brings in, the parser
+// never saw used. The imports are found in the tokens.
+func unused_imports(anon text: str, parser: parsing.Parser) -> [Unused] {
+    mut out: [Unused] = []
     let tokens = lexing.Lexer(source: text, pos: 0, start: 0).lex()
-    // Per `import` in the text: its alias's start (the string's), and each
-    // item's name and start.
-    mut alias_starts: [int64] = []
-    mut aliases: [str] = []
-    mut item_names: [[str]] = []
-    mut item_starts: [[int64]] = []
-    for i, t in tokens {
-        if t.kind is .KwImport and i + 1 < len(tokens) and tokens[i + 1].kind is .StringLit {
-            let path = parsing.parse_string_value(tokens[i + 1].value)
-            let parts = path.split("/")
-            aliases += [parts[len(parts) - 1]]
-            alias_starts += [tokens[i + 1].start]
-            mut names: [str] = []
-            mut starts: [int64] = []
-            if i + 2 < len(tokens) and tokens[i + 2].kind is .OpenCurly {
-                mut j = i + 3
-                for j < len(tokens) and not (tokens[j].kind is .CloseCurly) {
-                    if tokens[j].kind is .Identifier {
-                        names += [tokens[j].value]
-                        starts += [tokens[j].start]
-                    }
-                    j += 1
-                }
-            }
-            item_names += [names]
-            item_starts += [starts]
-        }
-    }
     let used = used_names(parser)
-    for k, alias in aliases {
-        let items = item_names[k]
+    for i, t in tokens {
+        if not (t.kind is .KwImport) or i + 1 >= len(tokens) or not (tokens[i + 1].kind is .StringLit) {
+            continue
+        }
+        let path = parsing.parse_string_value(tokens[i + 1].value)
+        let parts = path.split("/")
+        let alias = parts[len(parts) - 1]
+        // The whole line, with its newline.
+        mut line_start = t.start
+        for line_start > 0 and text[line_start - 1] != '\n' {
+            line_start -= 1
+        }
+        mut line_end = tokens[i + 1].end
+        for line_end < len(text) and text[line_end] != '\n' {
+            line_end += 1
+        }
+        if line_end < len(text) {
+            line_end += 1
+        }
+        // The names it brings in, `{ a, b }`, as token indexes.
+        mut items: [int64] = []
+        if i + 2 < len(tokens) and tokens[i + 2].kind is .OpenCurly {
+            mut j = i + 3
+            for j < len(tokens) and not (tokens[j].kind is .CloseCurly) {
+                if tokens[j].kind is .Identifier {
+                    items += [j]
+                }
+                j += 1
+            }
+        }
+        let title = "Remove unused import"
         if len(items) == 0 {
             if not used.contains(alias) {
                 // On the path, without its quotes.
-                out += [unused_warning(text, start: alias_starts[k] + 1, name: alias, message: f"`{alias}` is imported but never used")]
+                out += [Unused(name: alias, start: tokens[i + 1].start + 1, message: f"`{alias}` is imported but never used", :title, from: line_start, to: line_end, with: "")]
             }
             continue
         }
-        for n, item in items {
-            if not used.contains(item) {
-                out += [unused_warning(text, start: item_starts[k][n], name: item, message: f"`{item}` is imported but never used")]
+        for n, k in items {
+            let item = tokens[k]
+            if used.contains(item.value) {
+                continue
             }
+            // The item and the `, ` after it; the last, the `, ` before it;
+            // the only one, the line.
+            mut from = line_start
+            mut to = line_end
+            if len(items) > 1 and n + 1 < len(items) {
+                from = item.start
+                to = tokens[items[n + 1]].start
+            } else if len(items) > 1 {
+                from = tokens[items[n - 1]].end
+                to = item.end
+            }
+            out += [Unused(name: item.value, start: item.start, message: f"`{item.value}` is imported but never used", :title, :from, :to, with: "")]
         }
     }
     return out
+}
+
+// A quick fix replacing bytes `from` to `to` of the open document with `with`.
+func quick_fix(anon uri: str, text: str, title: str, from: int64, to: int64, with: str) -> json.Value {
+    let (l1, c1) = offset_position(text, offset: from)
+    let (l2, c2) = offset_position(text, offset: to)
+    let range = json.Value.Object(keys: ["start", "end"], values: [position_value(line: l1, character: c1), position_value(line: l2, character: c2)])
+    let edit = json.Value.Object(keys: ["range", "newText"], values: [range, json.str_value(with)])
+    let changes = json.Value.Object(keys: [uri], values: [json.array_of([edit])])
+    return json.Value.Object(keys: ["title", "kind", "edit"], values: [json.str_value(title), json.str_value("quickfix"), json.Value.Object(keys: ["changes"], values: [changes])])
+}
+
+// The standard library's modules by the name a file uses them by: `json` for
+// `stdlib/json.kod`, `http` for `stdlib/net/http.kod`. Found once.
+mut stdlib_names: Map[str, str]? = none
+
+func stdlib_module(anon name: str) -> str? {
+    if stdlib_names is none {
+        mut found: Map[str, str] = Map[str, str]()
+        if process.output(["find", "stdlib", "-name", "*.kod", "!", "-name", "*_test.kod"]) is process.Output(r) {
+            for line in sort.sorted(r.stdout.split("\n")) {
+                if not line.starts_with("stdlib/") or not line.ends_with(".kod") {
+                    continue
+                }
+                let module = line[len("stdlib/")..len(line) - len(".kod")]
+                let parts = module.split("/")
+                let alias = parts[len(parts) - 1]
+                if module != "builtins" and not module.starts_with("primitives/") and not found.contains(alias) {
+                    found[alias] = module
+                }
+            }
+        }
+        stdlib_names = found
+    }
+    if stdlib_names is Map[str, str](names) {
+        return names.get(name)
+    }
+    return none
+}
+
+// Where `import "module"` goes in `text`: before the first standard library
+// import that sorts after it, else after the last one, else before the
+// file's own imports, else after the comments the file starts with.
+func import_insert_at(anon text: str, module: str) -> int64 {
+    let tokens = lexing.Lexer(source: text, pos: 0, start: 0).lex()
+    mut after_last = -1
+    mut first_own = -1
+    for i, t in tokens {
+        if not (t.kind is .KwImport) or i + 1 >= len(tokens) or not (tokens[i + 1].kind is .StringLit) {
+            continue
+        }
+        let path = parsing.parse_string_value(tokens[i + 1].value)
+        mut line_start = t.start
+        for line_start > 0 and text[line_start - 1] != '\n' {
+            line_start -= 1
+        }
+        if path.starts_with("./") or path.starts_with("../") {
+            if first_own < 0 {
+                first_own = line_start
+            }
+            continue
+        }
+        if path > module {
+            return line_start
+        }
+        mut next = tokens[i + 1].end
+        for next < len(text) and text[next] != '\n' {
+            next += 1
+        }
+        if next < len(text) {
+            next += 1
+        }
+        after_last = next
+    }
+    if after_last >= 0 {
+        return after_last
+    }
+    if first_own >= 0 {
+        return first_own
+    }
+    mut at = 0
+    for at < len(text) and text[at..].starts_with("//") {
+        for at < len(text) and text[at] != '\n' {
+            at += 1
+        }
+        at += 1
+    }
+    if at > len(text) {
+        return len(text)
+    }
+    return at
 }

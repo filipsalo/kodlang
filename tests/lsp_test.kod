@@ -2265,3 +2265,67 @@ test "references and rename of enum variants" {
     assert blue == ["lib/colors.kod:3:4", "main.kod:3:25", "main.kod:9:9"]
     process.run(["rm", "-rf", dir])
 }
+
+// ── Quick fixes for warnings and unknown modules ──────────────────────────────
+
+// The quick fixes on `line` of `source`: each title, then its edits as
+// `line:character-line:character "new text"`.
+func fixes_at(anon source: str, line: int64) -> [str] {
+    let range = obj(["start", "end"], [position(line, 0), position(line, 200)])
+    let context = obj(["diagnostics"], [json.array_of([])])
+    let actions = items(ask_with(source, method: "textDocument/codeAction", params: obj(["range", "context"], [range, context])))
+    mut out: [str] = []
+    for a in actions {
+        mut shown = text(a.get("title"))
+        for e in items(a.get("edit").get("changes").get("file:///tmp/extras.kod")) {
+            let r = e.get("range")
+            let from = r.get("start")
+            let to = r.get("end")
+            shown += f" | {from.get("line").as_int()? or -1}:{from.get("character").as_int()? or -1}-{to.get("line").as_int()? or -1}:{to.get("character").as_int()? or -1} {text(e.get("newText")).replace("\n", to: "\\n")}"
+        }
+        out += [shown]
+    }
+    return out
+}
+
+func fixable_source() -> str {
+    return lines([
+        "import \"io\"",
+        "import \"json\"",
+        "import \"sort\" { sorted, sorted_by }",
+        "func main() -> int64 {",
+        "    let unused = io.is_file(\"x\")",
+        "    let b = sorted([2, 1])",
+        "    let t = time.monotonic_ns()",
+        "    return 0",
+        "}",
+    ])
+}
+
+test "quick fixes remove an unused import or imported name" {
+    let source = fixable_source()
+    assert fixes_at(source, line: 1) == ["Remove unused import | 1:0-2:0 "]
+    // `sorted_by` and the `, ` before it.
+    assert fixes_at(source, line: 2) == ["Remove unused import | 2:22-2:33 "]
+}
+
+test "a quick fix prefixes an unused local with _" {
+    assert fixes_at(fixable_source(), line: 4) == ["Prefix `unused` with `_` | 4:8-4:8 _"]
+}
+
+test "a quick fix imports a standard library module a name needs" {
+    // `time` comes after `sort`, among the standard library's imports.
+    assert has(fixes_at(fixable_source(), line: 6), "Import \"time\" | 3:0-3:0 import \"time\"\\n")
+    let source = lines([
+        "import \"io\"",
+        "func main() -> int64 {",
+        "    let r = http.get(\"x\")",
+        "    return 0",
+        "}",
+    ])
+    assert has(fixes_at(source, line: 2), "Import \"net/http\" | 1:0-1:0 import \"net/http\"\\n")
+    // A name no module of the standard library has gets none.
+    for fix in fixes_at(source.replace("http.get", to: "nosuch.get"), line: 2) {
+        assert not fix.starts_with("Import")
+    }
+}
