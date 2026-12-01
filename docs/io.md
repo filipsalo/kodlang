@@ -127,6 +127,7 @@ interface:
 |--------|---------|
 | `r.read_all()` | read until the end of the stream; `bytes or Error` |
 | `r.read_text()` | `read_all` as a `str`, its bytes as they are (`str(data)` turns any `bytes` into a `str` the same way); `str or Error` |
+| `r.lines()` | an iterator over the lines to the end of the stream, as `BufReader.read_line` gives them: `for line in try r.lines()` (see [Iterators](control-flow.md#iterators)). It reads through a `BufReader` of its own, which may read ahead of the last line it gave |
 | `r.read_exact(n)` | exactly `n` bytes, or an `UnexpectedEof` error; `bytes or Error` |
 | `r.copy_to(w)` | write everything until the end of the stream to the `Writer` `w`, a piece at a time; how many bytes that was; `int64 or Error` |
 | `w.write_all(data)` | write every byte, repeating `write` as needed; a `write` that accepts 0 bytes of a non-empty `data` is an `Other` error (`write returned 0`); `none or Error` |
@@ -161,6 +162,7 @@ let body = try br.read_exact(length)     // takes what is buffered first
 | `read_exact(n)` | the `Reader`'s, so exactly `n` bytes, or `UnexpectedEof` |
 | `read_until(delim)` | the bytes up to and excluding the byte `delim`, which is consumed; `bytes?`, none at the end of the stream; the last piece comes back even without a delimiter |
 | `read_line()` | `read_until(10)` as a `str`, minus a trailing `\r` (`str?`) |
+| `lines()` | an iterator over what `read_line` gives: `for line in try br.lines()` |
 
 Fields: `inner`, `limit: int64 = 1048576` (a `read_until` or `read_line` longer
 than this fails with an `InvalidInput` error `line too long` instead of

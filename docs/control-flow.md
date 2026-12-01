@@ -189,7 +189,62 @@ elements in the order they were first added.
 
 Arrays, `str`, `bytes`, `Map`, `Set` and `a..b` can be iterated, and so can a
 struct with a `values(self) -> [T]` method, such as a `Deque` or a `Heap`: the
-loop goes over the array `values()` gives. Any other kind of value is an error.
+loop goes over the array `values()` gives. Any other kind of value is an error,
+but an iterator.
+
+### Iterators
+
+A struct with a method `next(self) -> T?` (or `next(mut self)`) is an
+iterator: `for x in it` calls `next` until it gives `none`, and runs the body
+with each value it gave before that, one at a time, so nothing is gathered in
+an array first.
+
+```kod
+type Countdown = struct {
+    left: int64
+
+    func next(mut self) -> int64? {
+        if self.left == 0 {
+            return none
+        }
+        self.left -= 1
+        return self.left + 1
+    }
+}
+
+mut seen: [int64] = []
+for n in Countdown(left: 3) {
+    seen += [n]
+}
+assert seen == [3, 2, 1]
+```
+
+`break`, `continue`, labels and `for i, x in it` work as in any loop. A plain
+struct is a value, so the loop steps a copy and the iterator in a local is as
+it was after the loop; a `shared struct` iterator is used up. Such a struct
+goes by `next` even if it has `values()` too. The element's type is what
+`next` gives, without the `?`, so a generic iterator such as `Repeat[T]`
+gives `T`s.
+
+When `next` can fail, `next(self) -> T? or Error`, the loop says what a
+failure does, as a call does: `for x in try it` throws it from the function,
+`for x in must it` panics, and without either the loop is an error. The `try`
+or `must` covers every step, and also `it` itself when that can fail:
+
+```kod
+import "io"
+
+func main() -> none or Error {
+    mut n = 0
+    for line in try io.stdin().lines() {
+        n += len(line.split())
+    }
+    print(n)
+}
+```
+
+A `try` or `must` where neither the iterator nor its `next` can fail is an
+error.
 
 ## `break` and `continue`
 

@@ -1631,6 +1631,14 @@ type VariantUse = struct {
     variant: str
 }
 
+// A `for x in it` over an iterator, a struct with `next`: the expression that
+// gives the iterator (`it`, or `try it` when `it` can fail) and how a step's
+// failure is handled: 0 it can't fail, 1 `try`, 2 `must`.
+type NextLoop = struct {
+    value: int64
+    mode: int64
+}
+
 // An arm a `match` lacks: where its subject starts, and the pattern of an
 // arm that would cover what isn't, such as `.Green` or `none`.
 type MissingArm = struct {
@@ -1658,6 +1666,9 @@ type Codegen = shared struct {
     // And the variant each `.V`, `E.V` or pattern there names, by where the
     // variant's name starts.
     recorded_variants: Map[int64, VariantUse] = Map[int64, VariantUse]()
+    // For each iterator loop, by the expression giving its iterator: the
+    // `.next()` call made to learn what a step gives.
+    next_calls: Map[int64, int64] = Map[int64, int64]()
     // The inliner's probe of a callee's locals: collection types each `let`.
     inline_probe: bool = false
     // Frame slots that own a reference: released when the function exits.
@@ -18213,8 +18224,13 @@ type Codegen = shared struct {
     }
 
     func appended_by_loop(self, anon name: str, iter: int64, body: [int64]) -> TypeKind {
-        let iter_kind = self.infer_kind(iter)
         mut elem: TypeKind = .KUnknown
+        if self.next_loop(iter) is NextLoop(next_loop) {
+            self.update_var_kind(:name, kind: self.next_elem_kind(next_loop))
+            self.bind_var(name)
+            return self.appended_kind(body)
+        }
+        let iter_kind = self.infer_kind(iter)
         if iter_kind.is_array() {
             elem = iter_kind.array_elem()
         } else if iter_kind.is_str_or_bytes() {
@@ -24069,6 +24085,12 @@ type Codegen = shared struct {
     func compile_foreach(self, anon body: [int64], name: str, iter_id: int64) -> none {
         let label = self.loop_label_next
         self.loop_label_next = ""
+        // An iterator: a struct with `next`.
+        if self.next_loop(iter_id) is NextLoop(next_loop) {
+            self.loop_label_next = label
+            self.compile_next_foreach(body, :name, :iter_id, loop: next_loop)
+            return
+        }
         // A Map or Set goes over a snapshot of its keys or elements, an array.
         if self.infer_kind(iter_id) is .KStruct(idx, _type_args) and self.structs[idx].template_idx >= 0 {
             let noun = self.hashed_arg_noun(self.structs[idx].template_idx)
@@ -24249,6 +24271,113 @@ type Codegen = shared struct {
     // counter, both of one snapshot of `m`, held in locals of its own.
     // `for v in ch` over a `tasks.Channel`: `for ch.has_next() { let v = ch.take() ... }`,
     // the channel held in a local of its own so it is evaluated once.
+    // `for x in it` where `it` (or what `try it` / `must it` gives) is a
+    // struct with a `next` method; none for any other loop.
+    func next_loop(self, anon iter_id: int64) -> NextLoop? {
+        mut mode = 0
+        mut source = iter_id
+        match self.p.exprs[iter_id] {
+            .Try(inner) -> {
+                mode = 1
+                source = inner
+            }
+            .Must(inner) -> {
+                mode = 2
+                source = inner
+            }
+            else none
+        }
+        mut kind = self.infer_kind(source)
+        mut value = source
+        if mode > 0 and self.is_result_kind(kind) {
+            kind = self.result_inner_kind(kind)
+            value = iter_id
+        }
+        let .KStruct(idx, _args) = kind else { return none }
+        if self.structs[idx].template_idx >= 0 and (self.iterates_keys(idx) or self.hashed_arg_noun(self.structs[idx].template_idx) == "element") {
+            return none
+        }
+        if self.structs[idx].method_idx.get("next") is none {
+            return none
+        }
+        return NextLoop(:value, :mode)
+    }
+
+    // The type of one step of the iterator loop `next_loop` makes, what its
+    // `next` gives: `T?`, or `T? or Error`.
+    func next_step_kind(self, anon next_loop: NextLoop) -> TypeKind {
+        let key = next_loop.value
+        let call = self.next_calls.get(key)? or -1
+        if call >= 0 {
+            return self.infer_kind(call)
+        }
+        let made = self.method_call_expr(next_loop.value, method: "next")
+        self.next_calls[key] = made
+        return self.infer_kind(made)
+    }
+
+    // The element type of an iterator loop: what `next` gives, without its
+    // `?` or `or Error`; unknown when `next` isn't an iterator's.
+    func next_elem_kind(self, anon next_loop: NextLoop) -> TypeKind {
+        mut step = self.next_step_kind(next_loop)
+        if self.is_result_kind(step) {
+            step = self.result_inner_kind(step)
+        }
+        if step is .KOptional(inner) {
+            return inner
+        }
+        return .KUnknown
+    }
+
+    // `for name in it` over an iterator: the iterator is held in a `mut`
+    // local, and the loop is
+    //   for true { let Some(name) = it.next() else { break }; body }
+    // with `try` or `must` on the call when `next` can fail.
+    func compile_next_foreach(self, anon body: [int64], name: str, iter_id: int64, loop next_loop: NextLoop) -> none {
+        let span = self.p.expr_spans[iter_id]
+        let it_kind = self.infer_kind(next_loop.value)
+        let shown = self.kind_display(it_kind)
+        let step_kind = self.next_step_kind(next_loop)
+        let fallible = self.is_result_kind(step_kind)
+        mut optional = step_kind
+        if fallible {
+            optional = self.result_inner_kind(step_kind)
+        }
+        let .KOptional(_elem) = optional else {
+            self.report_error(f"error: `for` goes over `{shown}` with its `next`, which must be `func next(self) -> T?` (or `T? or Error`)", :span)
+            return
+        }
+        if fallible and next_loop.mode == 0 {
+            self.report_error(f"error: `next` of `{shown}` can fail; write `for x in try ...` or `for x in must ...`", :span)
+            return
+        }
+        if not fallible and next_loop.mode > 0 and next_loop.value != iter_id {
+            mut word = "try"
+            if next_loop.mode == 2 {
+                word = "must"
+            }
+            self.report_error(f"error: nothing in this loop can fail; drop the `{word}`", :span)
+            return
+        }
+        let it_name = f"__iter_{iter_id}"
+        if self.find_var_offset(it_name) == -9999 {
+            self.alloc_var(name: it_name, kind: it_kind)
+        }
+        self.compile_let(name: it_name, typ: 0, value: next_loop.value, mutable: true)
+        self.bind_var(it_name)
+        let it_ref = self.p.alloc_expr(.Ident(name: it_name), :span)
+        mut step = self.method_call_expr(it_ref, method: "next")
+        if fallible and next_loop.mode == 1 {
+            step = self.p.alloc_expr(.Try(inner: step), :span)
+        } else if fallible {
+            step = self.p.alloc_expr(.Must(inner: step), :span)
+        }
+        let pattern = self.p.alloc_pattern(.SomePat(binding: name))
+        let stop = self.p.alloc_stmt(.Break)
+        let first = self.p.alloc_stmt(.LetElse(:pattern, value: step, else_body: [stop]))
+        self.compile_for([first] + body, cond_id: self.p.alloc_expr(.BoolLit(value: true), :span))
+    }
+
     func compile_channel_foreach(self, anon body: [int64], name: str, iter_id: int64) -> none {
         let span = self.p.expr_spans[iter_id]
         let ch_name = f"__chan_{iter_id}"
