@@ -511,6 +511,7 @@ module.exports = grammar({
         $.index_expression,
         $.unwrap_expression,
         $.parenthesized_expression,
+        $.operator_function,
         $.tuple_expression,
         $.array_literal,
         $.implicit_variant,
@@ -526,6 +527,20 @@ module.exports = grammar({
       ),
 
     parenthesized_expression: ($) => seq("(", $._expression, ")"),
+
+    // `(+)`: an operator as a function of its two operands.
+    operator_function: ($) =>
+      seq(
+        "(",
+        field(
+          "operator",
+          alias(
+            choice("+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", "==", "!=", "<", "<=", ">", ">="),
+            $.operator,
+          ),
+        ),
+        ")",
+      ),
 
     tuple_expression: ($) =>
       seq(
