@@ -12,6 +12,7 @@
 #                         *_test.kod with tools/run_tests.kod: in parallel, then
 #                         the serial ones one at a time
 #   make fmt-check        kod fmt --check on every tracked .kod file but FMT_SKIP
+#   make editors-check    the Zed extension's highlight queries are the grammar's
 #   make gates            make fmt-check, make test, then make test again with
 #                         a poisoned runtime (-DRC_POISON); run before committing
 #   make selfhost-check   fixed point: stage1 compiles the compiler (stage2),
@@ -142,7 +143,7 @@ STAGE1_OBJS := \
     $(STAGE1)/kodc.o \
     $(STAGE1)/runtime_main.o
 
-.PHONY: all stage0 stage1 bootstrap bootstrap-snapshot kod test gates fmt-check selfhost-check asm-diff clean clean-apps clean-stage1
+.PHONY: all stage0 stage1 bootstrap bootstrap-snapshot kod test gates fmt-check editors-check selfhost-check asm-diff clean clean-apps clean-stage1
 
 # sh_kodc writes complete-looking assembly even when it reports errors;
 # without this a failed compile leaves a fresh .s that the next make
@@ -335,10 +336,16 @@ FMT_SKIP := tests/unit/match_negative_literal_test.kod tests/dep_parse_error_dep
 fmt-check: kod
 	@$(KOD_APP)/kod fmt --check $(filter-out $(FMT_SKIP),$(shell git ls-files '*.kod'))
 
+# The Zed extension carries a copy of the grammar's highlight queries.
+editors-check:
+	@cmp -s editors/tree-sitter-kod/queries/highlights.scm editors/zed/languages/kod/highlights.scm || \
+	    { echo "editors-check: editors/zed/languages/kod/highlights.scm differs from editors/tree-sitter-kod/queries/highlights.scm" >&2; exit 1; }
+
 POISON_CFLAGS := -target arm64-apple-darwin -I stdlib -O2 -DRC_POISON
 gates:
 	@if [ -e link.local.cfg ]; then echo "gates: link.local.cfg exists; move it aside first" >&2; exit 1; fi
 	$(MAKE) -s fmt-check
+	$(MAKE) -s editors-check
 	$(MAKE) -s test
 	@echo "==> gates: again with a poisoned runtime"
 	@trap 'rm -f link.local.cfg; $(MAKE) -s stage1 kod' EXIT; \

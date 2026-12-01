@@ -1,0 +1,29 @@
+# Kod for Zed
+
+Zed extension for the Kod language:
+
+- Highlighting, bracket and indent rules and the outline, from the
+  tree-sitter grammar in `../tree-sitter-kod/`.
+- Errors as you type, hover, go to definition and completion, from the
+  language server `kod lsp` (`tools/lsp.kod`).
+
+## Install
+
+1. Put the checkout's `kod` on your `PATH` (docs/install.md, "Using kod in
+   other projects"). The extension starts `kod lsp` with it, which builds the
+   server when the checkout changed.
+2. In Zed, run **zed: install dev extension** and pick this directory. Zed
+   checks out the grammar at the commit `extension.toml` names, from the
+   checkout `extension.toml` names (a `file://` URL: change it if your
+   checkout is elsewhere), and compiles it.
+
+A `kod-lsp` entry under `lsp` in Zed's settings overrides the command; remove
+one that names `build/apps/lsp/lsp`, which only works in the checkout.
+
+## Changing the grammar
+
+`languages/kod/highlights.scm` is a copy of the grammar's
+`queries/highlights.scm` and the gates check that they are the same. After a
+commit that changes the grammar, set `commit` in `extension.toml` to it and
+reinstall the extension (**zed: rebuild dev extension** may not pick up a new
+grammar commit).

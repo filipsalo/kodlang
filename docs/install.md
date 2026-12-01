@@ -78,7 +78,14 @@ and completion ([`kod lsp`](cli.md#kod-lsp)). An editor starts it with the
 `kod` on your `PATH`, so it works in any project and is rebuilt when the
 checkout changes.
 
-An editor that speaks LSP needs the command `kod lsp` for files ending
+`editors/` holds what editors need besides: `tree-sitter-kod/`, a
+[tree-sitter](https://tree-sitter.github.io) grammar, with queries for
+highlighting, and `zed/`, an extension for [Zed](https://zed.dev) that uses
+both. To install the extension, run *zed: install dev extension* in Zed and
+pick `editors/zed`. Zed builds the grammar from this repository's committed
+`editors/tree-sitter-kod/` at the commit named in `editors/zed/extension.toml`.
+
+Another editor that speaks LSP needs the command `kod lsp` for files ending
 in `.kod`.
 
 ## Linking
