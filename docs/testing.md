@@ -74,6 +74,20 @@ test "map lookup hits" {
 
 The aggregate exit code is 0 if every test passed, non-zero otherwise.
 
+## One test by name
+
+`kod test <path> --name NAME` runs only the tests named `NAME`, exactly; the
+others are left out of the output and the count. `NAME` can also be the
+name's string literal as the file writes it, quotes and escapes and all
+(`--name '"map lookup hits"'`), which is what Zed's ▶ beside a test passes.
+When no test has that name, `kod test` says `no test named NAME` on stderr
+and exits 1. The test binary takes the name from the environment variable
+`KOD_TEST_NAME`, which `--name` sets.
+
+```shell
+./kod test stdlib/map_test.kod --name "map lookup hits"
+```
+
 ## Each test in a process of its own
 
 Each test runs in a child process of the test binary, made with `fork` just

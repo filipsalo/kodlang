@@ -1,6 +1,6 @@
 // The test runner. `kod test` links this module into the test program: each
 // module's `__run_tests` dispatcher (emitted by codegen) calls `module_begin`
-// once, then `reset` and `report` around every test; `assert` inside a test and
+// once, then `begin_case` and `report` around every test; `assert` inside a test and
 // the builtin `fail` call `fail`; the program's `_main` calls `summary` last
 // and exits with what it returns. See docs/testing.md.
 //
@@ -41,15 +41,45 @@ func _colour() -> bool {
     return _colour_known == 1
 }
 
-// Prints a module's path as the header of its group of results, after a blank
-// line unless it is the first.
+// The module whose header isn't printed yet, "" when it is.
+mut _pending_module: str = ""
+// The one test name to run (`KOD_TEST_NAME`, set by `kod test --name`); none
+// for all. Read once, at the first test.
+mut _only: str? = none
+mut _only_read: bool = false
+// Whether the test about to be reported was left out by name.
+mut _skipped: bool = false
+
+// Notes a module's path, the header of its group of results, which is
+// printed with its first test that runs.
 func module_begin(anon path: str) -> none {
+    _pending_module = path
+}
+
+// Prints the pending module header, after a blank line unless it is the first.
+func _print_module() -> none {
+    if len(_pending_module) == 0 {
+        return
+    }
     if _group_seen {
         io.write_stdout("\n")
     }
     _group_seen = true
-    io.write_stdout(f"{path}\n")
+    io.write_stdout(f"{_pending_module}\n")
     io.flush_stdout()
+    _pending_module = ""
+}
+
+// Whether the test named `name` runs: all do, unless a name was asked for.
+func _selected(anon name: str) -> bool {
+    if not _only_read {
+        _only_read = true
+        _only = env_text("KOD_TEST_NAME")
+    }
+    if _only is str(want) {
+        return want == name
+    }
+    return true
 }
 
 // Starts a test's clock and its result.
@@ -66,7 +96,12 @@ func reset() -> none {
 // crash fails only that test. True in the child, which runs the test and then
 // `end_case`; false here, once the child has ended and its result is noted.
 // Without a child (fork failed), true, and the test runs here.
-func begin_case() -> bool {
+func begin_case(anon name: str) -> bool {
+    _skipped = not _selected(name)
+    if _skipped {
+        return false
+    }
+    _print_module()
     reset()
     io.flush_stdout()
     let pid = unsafe.c_int(libc.fork())
@@ -211,6 +246,9 @@ func fail(anon msg: str) -> none {
 
 // Called after each test: prints its `ok` or `FAIL` line with how long it took.
 func report(anon name: str) -> none {
+    if _skipped {
+        return
+    }
     _total += 1
     mut status = "ok  "
     if _failed {
@@ -232,6 +270,10 @@ func report(anon name: str) -> none {
 
 // Prints how many tests passed and returns the exit status: 1 if any failed.
 func summary() -> int64 {
+    if _only is str(name) and _total == 0 {
+        io.write_stderr(f"no test named {name}\n")
+        return 1
+    }
     mut elapsed: int64 = 0
     if _start_ns >= 0 {
         elapsed = time.monotonic_ns() - _start_ns

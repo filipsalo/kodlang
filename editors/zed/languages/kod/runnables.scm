@@ -8,8 +8,10 @@
   (#set! tag kod-main)
 )
 
+; The test's name, quotes and all, is ZED_CUSTOM_KOD_TEST_NAME, which
+; `kod test --name` takes as it is.
 (
   (test_declaration
-    name: (string_literal) @run)
+    name: (string_literal) @run @KOD_TEST_NAME)
   (#set! tag kod-test)
 )

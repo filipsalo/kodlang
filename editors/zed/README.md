@@ -8,7 +8,8 @@ Zed extension for the Kod language:
   inlay hints and formatting, from the language server `kod lsp`
   (`tools/lsp.kod`).
 - A ▶ beside `func main` and each `test` block, which runs `kod run` or
-  `kod test` on the file (`languages/kod/runnables.scm` and `tasks.json`).
+  `kod test` on that test alone, or on the whole file
+  (`languages/kod/runnables.scm` and `tasks.json`).
 
 ## Install
 

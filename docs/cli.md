@@ -55,9 +55,10 @@ the caret under the column in red. Set `NO_COLOR` to any non-empty value, or
 
 `kod` replaces itself with the program (`execvp`), so the program has your terminal. Its stdin, stdout and stderr are yours, its output appears as it is written, and its exit status, or the signal that killed it, is what your shell sees. (stdout is block-buffered when it is not a terminal; call `io.flush_stdout()` where the order of the two streams matters; a panic flushes it before its message.) If the program cannot be executed, `kod` says so and exits 127.
 
-### `kod test <path>`
+### `kod test <path> [--name NAME]`
 
 Run `test "..." { ... }` blocks. Path can be a file or a directory.
+`--name NAME` runs only the tests named `NAME` (see [Testing](testing.md#one-test-by-name)).
 
 - File: builds the file + all transitively-imported modules that contain tests, runs everything in one binary, prints a rolled-up summary.
 - Directory: walks for `*_test.kod` and builds them all into one program, with no temporary module, so two test files may share a file name. A file with a path component below the directory that starts with `.` (worktrees under `.claude/`, editor files) and a `build` directory directly below it are skipped; a `*_test.kod` that cannot be read (a link to nothing) stops the run. `kod test <file>` takes the file named, whatever its path.
@@ -66,6 +67,7 @@ Run `test "..." { ... }` blocks. Path can be a file or a directory.
 ./kod test stdlib/map_test.kod
 ./kod test stdlib            # everything under stdlib/
 ./kod test .                 # everything in the project
+./kod test stdlib/map_test.kod --name "map lookup hits"
 ```
 
 Both replace `kod` with the test binary, as `kod run` does with a program: its output appears as it is written and its exit status is `kod`'s. The test reporter flushes stdout around every result line and before a failure's detail goes to stderr, so the `ok`/`FAIL` lines and the `assertion failed` detail stay in order on a pipe or in a CI log too; output a test prints itself is flushed with them.
