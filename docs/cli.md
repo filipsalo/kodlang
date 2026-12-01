@@ -167,11 +167,18 @@ it. From that it gives:
   variant's field names, `none`, `Err(e)`, ...), before its closing `}`, with
   `{}` as the body in a `match` statement and `panic("not done")` in a `match`
   that gives a value.
-- **Highlights, references and rename** of a local: a `let`, `mut`, `for`
-  variable, parameter or name a pattern binds. Its declaration and every
-  use of that binding in the file, not of another of the same name that
-  hides it or that it hides; rename refuses a name that isn't an
-  identifier or is a keyword.
+- **Highlights, references and rename.** Of a local (a `let`, `mut`, `for`
+  variable, parameter or name a pattern binds): its declaration and every use
+  of that binding in the file, not of another of the same name that hides it
+  or that it hides. Of a function, method, type, field or module-level
+  `let`/`mut`: its declaration and every use in the project's files (see
+  symbols below) that has its name and imports its module, directly or not,
+  compiled to tell it from another of the same name; a highlight looks in the
+  open file only. A method is told by its receiver's type; where that isn't
+  known and several types have a method of the name, rename refuses and says
+  where. Rename also refuses a declaration outside the project (the standard
+  library's, in another project) and a new name that isn't an identifier or
+  is a keyword. Enum variants aren't found.
 - **Symbols across the project**: the functions, methods, types, enum
   variants and module-level `let`s and `mut`s of every `.kod` file in the
   editor's folder, by name (the letters typed, in order, in any case). When

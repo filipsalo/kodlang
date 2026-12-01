@@ -2017,3 +2017,108 @@ test "rename changes a local everywhere it is used" {
     let prepared = ask_with(source, method: "textDocument/prepareRename", params: obj(["position"], [position(1, 9)]))
     assert same(prepared.get("start"), position(1, 8))
 }
+
+// A project of two files under build/, the server's folder: `lib/shapes.kod`
+// declares, `main.kod` uses.
+func shapes_project() -> str {
+    let dir = f"{checkout()}/build/tmp_lsp_rename_{libc.getpid()}"
+    process.run(["mkdir", "-p", f"{dir}/lib"])
+    io.write_file(f"{dir}/lib/shapes.kod", lines([
+        "type Pt = struct {",
+        "    x: int64",
+        "    func scaled(self, by: int64) -> Pt {",
+        "        return Pt(x: self.x * by)",
+        "    }",
+        "}",
+        "type Box = struct {",
+        "    side: int64",
+        "    func scaled(self, by: int64) -> Box {",
+        "        return Box(side: self.side * by)",
+        "    }",
+        "}",
+        "func area(anon p: Pt) -> int64 {",
+        "    return p.x * p.x",
+        "}",
+    ]))
+    io.write_file(f"{dir}/main.kod", lines([
+        "import \"./lib/shapes\"",
+        "func main() -> int64 {",
+        "    let p = shapes.Pt(x: 2)",
+        "    let b = shapes.Box(side: 3)",
+        "    let q = p.scaled(by: 2)",
+        "    let c = b.scaled(by: 2)",
+        "    print(f\"{q.x} {c.side}\")",
+        "    return shapes.area(q)",
+        "}",
+    ]))
+    return dir
+}
+
+// The server's answer to `method` at `line`, `character` of `main.kod` in
+// the project `dir`, as `file:line:character` for each place, or the error.
+func in_project(anon dir: str, method: str, line: int64, character: int64, extra: json.Value) -> [str] {
+    let uri = f"file://{dir}/main.kod"
+    let source = must io.read_file(f"{dir}/main.kod")
+    let init = request(1, "initialize", params: obj(["rootUri"], [jstr(f"file://{dir}")]))
+    let base = obj(["textDocument", "position"], [obj(["uri"], [jstr(uri)]), position(line, character)])
+    let params = obj(params_keys(base) + params_keys(extra), params_values(base) + params_values(extra))
+    let got = response(drive([init, did_open(uri, text: source), request(2, method, :params), shutdown(3), exit_message()]), 2)
+    if not got.get("error").is_null() {
+        return [f"error: {text(got.get("error").get("message"))}"]
+    }
+    let result = got.get("result")
+    mut places: [json.Value] = []
+    if method == "textDocument/rename" {
+        match result.get("changes") {
+            .Object(keys, values) -> {
+                for i, k in keys {
+                    for e in items(values[i]) {
+                        places += [obj(["uri", "range"], [jstr(k), e.get("range")])]
+                    }
+                }
+            }
+            else -> {}
+        }
+    } else {
+        places = items(result)
+    }
+    mut out: [str] = []
+    for p in places {
+        // A highlight is in the open file and names none.
+        let file = (p.get("uri").as_str()? or uri)[len(f"file://{dir}/")..]
+        let at = p.get("range").get("start")
+        out += [f"{file}:{at.get("line").as_int()? or -1}:{at.get("character").as_int()? or -1}"]
+    }
+    return sort.sorted(out)
+}
+
+func with_declaration() -> json.Value {
+    return obj(["context"], [obj(["includeDeclaration"], [json.Value.Bool(value: true)])])
+}
+
+func new_name(anon name: str) -> json.Value {
+    return obj(["newName"], [jstr(name)])
+}
+
+test "references and rename of declarations across the project" {
+    let dir = shapes_project()
+    // A function: its declaration and its use in another file.
+    let area = in_project(dir, method: "textDocument/references", line: 7, character: 19, extra: with_declaration())
+    assert area == ["lib/shapes.kod:12:5", "main.kod:7:18"]
+    // A type: declaration, parameter and return types, constructors, `shapes.Pt`.
+    let point = in_project(dir, method: "textDocument/rename", line: 2, character: 19, extra: new_name("Point"))
+    assert point == ["lib/shapes.kod:0:5", "lib/shapes.kod:12:18", "lib/shapes.kod:2:36", "lib/shapes.kod:3:15", "main.kod:2:19"]
+    // A method, by its receiver's type: `Pt`'s `scaled`, not `Box`'s.
+    let scaled = in_project(dir, method: "textDocument/rename", line: 4, character: 15, extra: new_name("times"))
+    assert scaled == ["lib/shapes.kod:2:9", "main.kod:4:14"]
+    // A field: declaration, labels, `self.x`, `p.x`, and in an f-string.
+    let field = in_project(dir, method: "textDocument/rename", line: 6, character: 15, extra: new_name("left"))
+    assert field == ["lib/shapes.kod:13:13", "lib/shapes.kod:13:19", "lib/shapes.kod:1:4", "lib/shapes.kod:3:18", "lib/shapes.kod:3:26", "main.kod:2:22", "main.kod:6:15"]
+    // In the open file only, a highlight.
+    let here = in_project(dir, method: "textDocument/documentHighlight", line: 2, character: 19, extra: obj([], []))
+    assert len(here) == 1
+    // Not what is declared outside the project.
+    let outside = in_project(dir, method: "textDocument/rename", line: 6, character: 6, extra: new_name("show"))
+    assert len(outside) == 1 and outside[0].starts_with("error: `print` is declared outside the project")
+    process.run(["rm", "-rf", dir])
+}
