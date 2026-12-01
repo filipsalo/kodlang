@@ -454,9 +454,11 @@ assert len(seen) == 5 and seen.total() == 10
 | `c.add_all(xs)` | adds one for each item of `xs` |
 | `c.count(x)` | `x`'s count, 0 for an item never added |
 | `c.most_common(n)` | the `n` items with the highest counts, highest first, as `[(T, int64)]`; items with equal counts in the order they were first added; all of them when `n` is `len(c)` or more |
+| `c.least_common(n)` | the `n` items with the lowest counts, lowest first, the same way |
 | `c.items()` | every item and its count, in the order the items were first added |
 | `c.total()` | the sum of the counts |
 | `len(c)`, `c.is_empty()` | how many different items it has counted |
 
-`most_common` sorts the items by count, O(m log m) for `m` items. A counter is
+`most_common` and `least_common` sort the items by count, O(m log m) for `m`
+items. A counter is
 a value, like a map: `let before = seen` keeps the counts it had.
