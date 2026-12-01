@@ -159,7 +159,13 @@ it. From that it gives:
 - **Hover**: the type of a name, a declaration with its doc comment, or a
   function's signature.
 - **Go to definition** of a function, method, type or field.
-- **Completion** after `.`, and of the file's top-level names, its imports and types.
+- **Completion** after `.` (a value's methods and fields, a module's
+  functions); after a `.` that starts a value or pattern, the variants of
+  the enum expected there (the matched value's in a `match` arm or after
+  `is`, a written type's in `let c: Color = .`, else every enum the file
+  sees); in a call, the labels of the parameters not given yet (`to: `);
+  and of the file's top-level names, its imports and types, and the locals
+  declared before the cursor in its function.
 - **Signature help**: typing a call shows the function's parameters, with
   the one being typed marked, by its label once one is written (`to: `) and
   by position before that.

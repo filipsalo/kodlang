@@ -1251,7 +1251,15 @@ func handle_completion(id_val: json.Value, params: json.Value) -> none {
         word_start -= 1
     }
     let after_dot = word_start > 0 and text[word_start - 1] == '.'
-    if len(qualifier) > 0 or after_dot {
+    // A `.` that starts a value or a pattern: the variants of the enum there.
+    let bare_dot = after_dot and (word_start < 2 or not (is_ident_char(text[word_start - 2]) or text[word_start - 2] == ')' or text[word_start - 2] == ']' or text[word_start - 2] == '?'))
+    if bare_dot {
+        for e in expected_enums(:cg, :text, dot: word_start - 1) {
+            for v in cg.enums[e].variants {
+                items += [json.Value.Object(keys: ["label", "kind", "detail"], values: [json.str_value(v.name), json.int_value(20), json.str_value(cg.enums[e].name)])]
+            }
+        }
+    } else if len(qualifier) > 0 or after_dot {
         mut is_module: bool = false
         for alias in cg.import_local {
             if alias == qualifier {
@@ -1326,6 +1334,29 @@ func handle_completion(id_val: json.Value, params: json.Value) -> none {
             }
         }
     } else {
+        // In a call: the labels not given yet, when this argument has none.
+        if open_call(text, :offset) is OpenCall(call) and len(call.label) == 0 {
+            let found = describe(:cg, :text, offset: call.name_start, word_start: call.name_start, word: call.name)
+            let given = labels_given(text, :offset)
+            for (start, end) in parameter_spans(found.signature) {
+                let label = parameter_label(found.signature[start..end])
+                if len(label) > 0 and label != "self" and not arrays.contains(given, label) {
+                    items += [json.Value.Object(keys: ["label", "kind", "detail"], values: [json.str_value(f"{label}: "), json.int_value(5), json.str_value(found.signature[start..end])])]
+                }
+            }
+        }
+        // The locals declared before the cursor in its function.
+        mut seen: [str] = []
+        let scope = scope_start(text, :offset)
+        for at, declaration in cached_refs {
+            if at == declaration and at > scope and at < offset {
+                let name = word_at_offset(source: text, offset: at)
+                if len(name) > 0 and not arrays.contains(seen, name) and should_include(:name, :show_internal) {
+                    seen += [name]
+                    items += [completion_item(label: name, kind: 6)]
+                }
+            }
+        }
         for n in cg.func_names {
             if should_include(name: n, :show_internal) {
                 items += [completion_item(label: n, kind: 3)]
@@ -2698,4 +2729,158 @@ func import_insert_at(anon text: str, module: str) -> int64 {
         return len(text)
     }
     return at
+}
+
+// ── Completion helpers ────────────────────────────────────────────────────────
+
+// The enums whose variants a `.` at byte `dot` may start: the value's matched
+// in the `match` whose arms it is among or before an `is`, the written
+// type's in `name: T = .`, else every enum the file can name.
+func expected_enums(cg: codegen.Codegen, text: str, dot: int64) -> [int64] {
+    let tokens = lexing.Lexer(source: text[..dot], pos: 0, start: 0).lex()
+    mut n = len(tokens)
+    for n > 0 and (tokens[n - 1].kind is .EOL or tokens[n - 1].kind is .EOF or tokens[n - 1].kind is .Comment) {
+        n -= 1
+    }
+    mut known: int64 = -1
+    // `x is .`
+    if n >= 2 and tokens[n - 1].kind is .KwIs {
+        known = enum_of_value(:cg, start: tokens[n - 2].start)
+    }
+    // `name: T = .` or `name: T? = .`
+    if known < 0 and n >= 3 and tokens[n - 1].kind is .Equal {
+        mut k = n - 2
+        if tokens[k].kind is .Question {
+            k -= 1
+        }
+        if k >= 1 and tokens[k].kind is .Identifier {
+            mut qualifier = ""
+            if k >= 2 and tokens[k - 1].kind is .Dot and tokens[k - 2].kind is .Identifier {
+                qualifier = tokens[k - 2].value
+            }
+            let type_ref = buffer_type(:cg, :qualifier, word: tokens[k].value)
+            if type_ref >= 0 and type_ref % 4 == 1 {
+                known = type_ref / 4
+            }
+        }
+    }
+    // An arm of the innermost open `{`, a `match`'s.
+    if known < 0 and (n == 0 or tokens[n - 1].kind is .OpenCurly or tokens[n - 1].start < line_start_of(text, offset: dot)) {
+        mut open: [int64] = []
+        for i in 0..n {
+            if tokens[i].kind is .OpenCurly {
+                open += [i]
+            } else if tokens[i].kind is .CloseCurly and len(open) > 0 {
+                open = open[..len(open) - 1]
+            }
+        }
+        if len(open) > 0 {
+            let brace = open[len(open) - 1]
+            mut m = brace - 1
+            for m >= 0 and not (tokens[m].kind is .KwMatch) and not (tokens[m].kind is .EOL) {
+                m -= 1
+            }
+            if m >= 0 and tokens[m].kind is .KwMatch and m + 1 < brace {
+                known = enum_of_value(:cg, start: tokens[brace - 1].start)
+                if known < 0 {
+                    known = enum_of_value(:cg, start: tokens[m + 1].start)
+                }
+            }
+        }
+    }
+    if known >= 0 {
+        return [known]
+    }
+    mut all: [int64] = []
+    for i, e in cg.enums {
+        if len(e.def_path) > 0 and not e.is_union and e.template_idx < 0 and buffer_type(:cg, qualifier: "", word: e.name) == i * 4 + 1 {
+            all += [i]
+        }
+    }
+    return all
+}
+
+// The enum (or optional enum) a value whose last name starts at `start` has,
+// as the compiler recorded it; -1 when it isn't one.
+func enum_of_value(cg: codegen.Codegen, start: int64) -> int64 {
+    mut found = cg.recorded_kinds.get(start * 4)
+    if found is none {
+        found = cg.recorded_kinds.get(start * 4 + 1)
+    }
+    if found is none {
+        found = cg.recorded_kinds.get(start * 4 + 2)
+    }
+    let Some(kind) = found else {
+        return -1
+    }
+    mut k = kind
+    if k is .KOptional(inner) {
+        k = inner
+    }
+    if k is .KEnum(idx) and not cg.enums[idx].is_union {
+        if cg.enums[idx].template_idx >= 0 {
+            return cg.enums[idx].template_idx
+        }
+        return idx
+    }
+    return -1
+}
+
+func line_start_of(anon text: str, offset: int64) -> int64 {
+    mut at = offset
+    for at > 0 and text[at - 1] != '\n' {
+        at -= 1
+    }
+    return at
+}
+
+// The labels already given in the call open at `offset`.
+func labels_given(anon text: str, offset: int64) -> [str] {
+    let tokens = lexing.Lexer(source: text[..offset], pos: 0, start: 0).lex()
+    mut open: [int64] = []
+    for i, t in tokens {
+        if t.kind is .OpenParen or t.kind is .OpenBracket or t.kind is .OpenCurly {
+            open += [i]
+        } else if (t.kind is .CloseParen or t.kind is .CloseBracket or t.kind is .CloseCurly) and len(open) > 0 {
+            open = open[..len(open) - 1]
+        }
+    }
+    mut out: [str] = []
+    if len(open) == 0 {
+        return out
+    }
+    mut depth = 0
+    mut arg_start = true
+    for i in open[len(open) - 1] + 1..len(tokens) {
+        let k = tokens[i].kind
+        if k is .OpenParen or k is .OpenBracket or k is .OpenCurly {
+            depth += 1
+        } else if k is .CloseParen or k is .CloseBracket or k is .CloseCurly {
+            depth -= 1
+        } else if depth == 0 and k is .Comma {
+            arg_start = true
+            continue
+        } else if depth == 0 and arg_start and k is .Identifier and i + 1 < len(tokens) and tokens[i + 1].kind is .Colon {
+            out += [tokens[i].value]
+        } else if depth == 0 and arg_start and k is .Colon and i + 1 < len(tokens) and tokens[i + 1].kind is .Identifier {
+            out += [tokens[i + 1].value]
+        }
+        if not (k is .EOL) {
+            arg_start = false
+        }
+    }
+    return out
+}
+
+// Where the function or test the cursor at `offset` is in starts: the last
+// `func` or `test` that begins a line before it.
+func scope_start(anon text: str, offset: int64) -> int64 {
+    let tokens = lexing.Lexer(source: text[..offset], pos: 0, start: 0).lex()
+    mut start = 0
+    for i, t in tokens {
+        if (t.kind is .KwFunc or t.kind is .KwTest) and (i == 0 or tokens[i - 1].kind is .EOL) {
+            start = t.start
+        }
+    }
+    return start
 }
