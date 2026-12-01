@@ -162,6 +162,18 @@ it. From that it gives:
   tuple's names (`let (a, b) = ...`) get none.
 - **Formatting**: the file as `kod fmt` would write it; a file with a syntax
   error is left as it is.
+- **Quick fix** *Add missing arms*, on a `match` that doesn't cover every
+  case: an arm for each case it lacks (`.Green`, `.Blue(level)` with the
+  variant's field names, `none`, `Err(e)`, ...), before its closing `}`, with
+  `{}` as the body in a `match` statement and `panic("not done")` in a `match`
+  that gives a value.
+- **Symbols across the project**: the functions, methods, types, enum
+  variants and module-level `let`s and `mut`s of every `.kod` file in the
+  editor's folder, by name (the letters typed, in order, in any case). When
+  the folder is a git repository's root, the files are those git tracks or
+  would (`git ls-files --cached --others --exclude-standard`); otherwise every
+  `.kod` file below it but in dot-directories, `build/` and `.kod-build/`. A
+  file is parsed again only when it changed.
 
 ## Build outputs
 

@@ -1623,6 +1623,13 @@ func inline_expr_size(anon p: parsing.Parser, anon id: int64) -> int64 {
     }
 }
 
+// An arm a `match` lacks: where its subject starts, and the pattern of an
+// arm that would cover what isn't, such as `.Green` or `none`.
+type MissingArm = struct {
+    subject_start: int64
+    pattern: str
+}
+
 type Codegen = shared struct {
     // KOD_SHADOW_TYPES: report an expression whose inferred type changes within one function.
     shadow_types: bool = false
@@ -1638,6 +1645,8 @@ type Codegen = shared struct {
     // And the type each `let`, `mut` and `for` binding there got, keyed by
     // the offset of its value (for a `for`, of what it goes over).
     recorded_bindings: Map[int64, TypeKind] = Map[int64, TypeKind]()
+    // And the arms a `match` there lacks, for a quick fix that adds them.
+    missing_arms: [MissingArm] = []
     // The inliner's probe of a callee's locals: collection types each `let`.
     inline_probe: bool = false
     // Frame slots that own a reference: released when the function exits.
@@ -4788,6 +4797,7 @@ type Codegen = shared struct {
         }
         if self.missing_case(rows, kinds: [kind]) is Some(witness) {
             self.report_error(f"error: match on `{self.kind_display(kind)}` doesn't cover `{witness[0]}`", span: self.p.expr_spans[subject_id])
+            self.note_missing_arm(subject_id, pattern: witness[0])
         }
     }
 
@@ -4972,9 +4982,11 @@ type Codegen = shared struct {
             }
             if not has_ok {
                 self.report_error("error: match on `T or Error` doesn't cover `Ok(_)`", span: self.p.expr_spans[subject_id])
+                self.note_missing_arm(subject_id, pattern: "Ok(value)")
             }
             if not has_err {
                 self.report_error("error: match on `T or Error` doesn't cover `Err(_)`", span: self.p.expr_spans[subject_id])
+                self.note_missing_arm(subject_id, pattern: "Err(e)")
             }
             return none
         }
@@ -5008,9 +5020,18 @@ type Codegen = shared struct {
                     }
                 }
                 if not covered and enum_info.is_union {
-                    self.report_error(f"error: match on `{self.enum_display_name(enum_idx)}` doesn't cover `{self.kind_display(variant.field_kinds[0])}`", span: self.p.expr_spans[subject_id])
+                    let shown = self.kind_display(variant.field_kinds[0])
+                    self.report_error(f"error: match on `{self.enum_display_name(enum_idx)}` doesn't cover `{shown}`", span: self.p.expr_spans[subject_id])
+                    if not shown.contains("[") {
+                        self.note_missing_arm(subject_id, pattern: f"{shown}(_)")
+                    }
                 } else if not covered {
                     self.report_error(f"error: match on `{self.enum_display_name(enum_idx)}` doesn't cover variant `{variant.name}`", span: self.p.expr_spans[subject_id])
+                    mut pattern = f".{variant.name}"
+                    if len(variant.field_names) > 0 {
+                        pattern = f"{pattern}({", ".join(variant.field_names)})"
+                    }
+                    self.note_missing_arm(subject_id, :pattern)
                 }
             }
         }
@@ -5035,9 +5056,11 @@ type Codegen = shared struct {
             }
             if not has_some {
                 self.report_error("error: match on optional doesn't cover `Some(_)`", span: self.p.expr_spans[subject_id])
+                self.note_missing_arm(subject_id, pattern: "Some(value)")
             }
             if not has_none {
                 self.report_error("error: match on optional doesn't cover `none`", span: self.p.expr_spans[subject_id])
+                self.note_missing_arm(subject_id, pattern: "none")
             }
         }
         // An interface's set of implementors isn't enumerable, so a match on
@@ -5059,9 +5082,11 @@ type Codegen = shared struct {
             }
             if not has_true {
                 self.report_error("error: match on bool doesn't cover `true`", span: self.p.expr_spans[subject_id])
+                self.note_missing_arm(subject_id, pattern: "true")
             }
             if not has_false {
                 self.report_error("error: match on bool doesn't cover `false`", span: self.p.expr_spans[subject_id])
+                self.note_missing_arm(subject_id, pattern: "false")
             }
         }
         // int64 and str matches can't be enumerated exhaustively, so
@@ -18382,6 +18407,21 @@ type Codegen = shared struct {
             return false
         }
         return not self.kind_has_unknown(kind)
+    }
+
+    // An arm with `pattern` would cover what the match on `subject_id` lacks,
+    // for the LSP.
+    func note_missing_arm(self, anon subject_id: int64, pattern: str) -> none {
+        if not self.recording(.KBool) {
+            return
+        }
+        let start = self.p.expr_spans[subject_id].start
+        for arm in self.missing_arms {
+            if arm.subject_start == start and arm.pattern == pattern {
+                return
+            }
+        }
+        self.missing_arms += [MissingArm(subject_start: start, :pattern)]
     }
 
     // The type the binding `name` just got from `value`, for the LSP.

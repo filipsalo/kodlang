@@ -1808,3 +1808,130 @@ test "hover on a let shows the binding's type" {
     let h = hover_and_diagnostics(source, line: 1, character: 8)
     assert hover_text(h).contains("n: int64")
 }
+
+// ── Quick fixes, project symbols ──────────────────────────────────────────────
+
+// The edits of the "Add missing arms" action at `line` of `source`, as the
+// text each inserts; [] when there is no such action.
+func missing_arms_at(anon source: str, line: int64) -> [str] {
+    let range = obj(["start", "end"], [position(line, 0), position(line, 0)])
+    let context = obj(["diagnostics"], [json.array_of([])])
+    let actions = items(ask_with(source, method: "textDocument/codeAction", params: obj(["range", "context"], [range, context])))
+    mut out: [str] = []
+    for a in actions {
+        if text(a.get("title")) == "Add missing arms" {
+            let uri = "file:///tmp/extras.kod"
+            for e in items(a.get("edit").get("changes").get(uri)) {
+                let at = e.get("range").get("start")
+                out += [f"{at.get("line").as_int()? or -1}:{at.get("character").as_int()? or -1} {text(e.get("newText"))}"]
+            }
+        }
+    }
+    return out
+}
+
+func color_source(anon body: [str]) -> str {
+    return lines([
+        "type Color = enum {",
+        "    Red",
+        "    Green",
+        "    Blue(level: int64, alpha: int64)",
+        "}",
+        "",
+        "func f(c: Color, o: int64?) -> int64 {",
+    ] + body + ["}"])
+}
+
+test "a quick fix adds the arms a match statement lacks" {
+    let source = color_source([
+        "    match c {",
+        "        .Red -> return 1",
+        "    }",
+        "    return 0",
+    ])
+    let got = missing_arms_at(source, line: 7)
+    if got != ["9:0         .Green -> {}\n        .Blue(level, alpha) -> {}\n"] {
+        fail(f"{got}")
+    }
+}
+
+test "a quick fix's arms in a match that gives a value panic" {
+    let source = color_source([
+        "    return match o {",
+        "        Some(n) -> n",
+        "    }",
+    ])
+    let got = missing_arms_at(source, line: 7)
+    if got != ["9:0         none -> panic(\"not done\")\n"] {
+        fail(f"{got}")
+    }
+    // A match that covers everything gets none.
+    let full = color_source(["    return match o {", "        Some(n) -> n", "        none -> 0", "    }"])
+    assert len(missing_arms_at(full, line: 7)) == 0
+}
+
+// The symbols matching `query` in a project of two files, as `name container
+// file:line`.
+func project_symbols(anon query: str) -> [str] {
+    let root = checkout()
+    let dir = f"{root}/build/tmp_lsp_symbols_{libc.getpid()}"
+    process.run(["mkdir", "-p", f"{dir}/lib", f"{dir}/.hidden"])
+    io.write_file(f"{dir}/main.kod", lines([
+        "import \"./lib/shapes\"",
+        "let LIMIT: int64 = 3",
+        "func main() -> int64 {",
+        "    return shapes.area(shapes.Pt(x: 1, y: 2))",
+        "}",
+    ]))
+    io.write_file(f"{dir}/lib/shapes.kod", lines([
+        "type Pt = struct {",
+        "    x: int64",
+        "    y: int64",
+        "    func scaled(self, by: int64) -> Pt {",
+        "        return Pt(x: self.x * by, y: self.y * by)",
+        "    }",
+        "}",
+        "type Shape = enum {",
+        "    Dot",
+        "    Square(side: int64)",
+        "}",
+        "func area(anon p: Pt) -> int64 {",
+        "    return p.x * p.y",
+        "}",
+    ]))
+    io.write_file(f"{dir}/.hidden/skipped.kod", "func area_hidden() -> int64 {\n    return 0\n}\n")
+    let init = request(1, "initialize", params: obj(["rootUri"], [jstr(f"file://{dir}")]))
+    let responses = drive([init, request(2, "workspace/symbol", params: obj(["query"], [jstr(query)])), shutdown(3), exit_message()])
+    process.run(["rm", "-rf", dir])
+    mut out: [str] = []
+    for sym in items(response(responses, 2).get("result")) {
+        let loc = sym.get("location")
+        let file = text(loc.get("uri"))[len(f"file://{dir}/")..]
+        let line = loc.get("range").get("start").get("line").as_int()? or -1
+        let container = sym.get("containerName").as_str()? or "-"
+        out += [f"{text(sym.get("name"))} {container} {file}:{line}"]
+    }
+    return out
+}
+
+test "workspace symbols find the project's declarations by name" {
+    let areas = project_symbols("area")
+    if areas != ["area - lib/shapes.kod:11"] {
+        fail(f"{areas}")
+    }
+    // Letters in order, in any case; methods and variants name their type.
+    let scaled = project_symbols("scd")
+    if scaled != ["scaled Pt lib/shapes.kod:3"] {
+        fail(f"{scaled}")
+    }
+    let square = project_symbols("SQ")
+    if square != ["Square Shape lib/shapes.kod:9"] {
+        fail(f"{square}")
+    }
+    let all = project_symbols("")
+    for want in ["LIMIT - main.kod:1", "main - main.kod:2", "Pt - lib/shapes.kod:0", "Shape - lib/shapes.kod:7", "Dot Shape lib/shapes.kod:8"] {
+        if not has(all, want) {
+            fail(f"no {want} in {all}")
+        }
+    }
+}
