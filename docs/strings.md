@@ -298,11 +298,11 @@ string.
 
 ```kod
 "a,b,,c".split(",")                    // ["a", "b", "", "c"]
+" 1  2\t3\n".split()                    // ["1", "2", "3"]
 "3-5".split_once("-")                  // ("3", "5"), as a (str, str)?
 "".split(",")                          // [""]
 "abc".split("")                        // ["abc"]
 "a\r\nb\n".lines()                      // ["a", "b"]
-" 1  2\t3\n".split_whitespace()          // ["1", "2", "3"]
 "  hi\r\n".trim()                     // "hi"
 "  hi ".trim_start()                   // "hi "
 "  hi ".trim_end()                     // "  hi"
@@ -311,13 +311,14 @@ string.
 "a-b-c".replace("-", to: "+")        // "a+b+c"
 ```
 
-`split` always returns at least one element and keeps empty pieces, so
+`split(sep)` always returns at least one element and keeps empty pieces, so
 `sep.join(s.split(sep)) == s` for a non-empty `sep`. An empty separator
-doesn't split. `split_once` gives what is before the first `sep` and what is after
+doesn't split. `split()`, without a separator, splits at runs of space, tab,
+`\n` and `\r` and gives no empty pieces, so `"".split()` and `"  ".split()`
+are `[]`, as Python's `split()` does. `split_once` gives what is before the first `sep` and what is after
 it, or `none` when `sep` isn't there, so `let (k, v) = must line.split_once(": ")`
 takes a line apart. `lines` splits at each `\n` and drops a `\r` before it; a newline at
-the end makes no empty line after it, so `"".lines()` is `[]`. `split_whitespace`
-gives the pieces between runs of space, tab, `\n` and `\r`, with no empty ones.
+the end makes no empty line after it, so `"".lines()` is `[]`.
 `trim` removes space, tab, `\n`, `\r` from the ends. `replace`
 replaces every non-overlapping match from the left; an empty `old` replaces
 nothing. `repeat` with a count of 0 or less gives `""`.
