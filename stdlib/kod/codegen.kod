@@ -9411,8 +9411,74 @@ type Codegen = shared struct {
         }
     }
 
-    func report_generic_value(self, anon name: str, span: ast.Span) -> none {
+    func report_generic_value(self, anon name: str, span: ast.Span, expr_id: int64 = 0) -> none {
+        // `(+)`: `#ops.add` to the parser.
+        if expr_id > 0 and self.p.exprs[expr_id] is .Binary(lhs, _op, rhs) and self.p.exprs[lhs] is .Ident(module) and module == "#ops" and self.p.exprs[rhs] is .Ident(f) {
+            self.report_error(f"error: `({operator_symbol(f)})` needs a function type to say what its operands are, as a parameter's does; or write `ops.{f}[T]` with the type", :span)
+            return
+        }
         self.report_error(f"error: generic function `{name}` needs its type arguments to be a value: `{name}[...]`", :span)
+    }
+
+    // The generic function `value_id` names without type arguments, `f` or
+    // `m.f`; none for anything else.
+    func bare_generic_fn(self, anon value_id: int64) -> FnRef? {
+        match self.p.exprs[value_id] {
+            .Ident(key) -> {
+                if self.var_index(key) >= 0 or self.calls_local(key) {
+                    return none
+                }
+                let name = self.source_name(key)
+                let slot = self.lookup_func(name)
+                if slot == -1 or not self.is_generic_sig(self.fn_sig(slot)) {
+                    return none
+                }
+                return FnRef(sig: self.fn_sig(slot), label: self.fn_label(slot), :name)
+            }
+            .Binary(_lhs, op, _rhs) -> {
+                if not (op is .Dot) {
+                    return none
+                }
+                let slot = self.module_fn_value(value_id)
+                if slot == -1 or not self.is_generic_sig(self.import_fn_at(slot).sig) {
+                    return none
+                }
+                let ifn = self.import_fn_at(slot)
+                return FnRef(sig: ifn.sig, label: ifn.label, name: ifn.name)
+            }
+            else return none
+        }
+    }
+
+    // The instance of the generic function `fn_ref` that goes where the
+    // function type `expected` is, its type arguments settled from that type's
+    // parameters and result as from a call's arguments: its index in
+    // func_insts, -1 when they don't all settle.
+    func generic_fn_instance_for(self, anon fn_ref: FnRef, expected: TypeKind, span: ast.Span) -> int64 {
+        let .KFunc(params, ret) = expected else { return -1 }
+        let sig = fn_ref.sig
+        let decl = sig.src_p.func_decls[sig.decl_id]
+        if len(decl.params) != len(params) {
+            return -1
+        }
+        let bound = SettledArgs(kinds: [])
+        for _type_param in sig.type_params {
+            bound.kinds += [.KUnknown]
+        }
+        for i, param in decl.params {
+            self.settle_type_params(param.typ, kind: params[i], :sig, :bound)
+        }
+        if decl.return_typ != 0 {
+            self.settle_type_params(decl.return_typ, kind: ret, :sig, :bound)
+        }
+        for kind in bound.kinds {
+            if kind is .KUnknown {
+                return -1
+            }
+        }
+        let idx = self.func_instance(fn_ref, type_args: bound.kinds)
+        self.queue_func_instance(idx, :span)
+        return idx
     }
 
     // Dead code after a `return` doesn't count.
@@ -12520,7 +12586,7 @@ type Codegen = shared struct {
                     let slot = self.lookup_func(name)
                     if slot != -1 {
                         if self.is_generic_sig(self.fn_sig(slot)) {
-                            self.report_generic_value(name, span: self.p.expr_spans[expr_id])
+                            self.report_generic_value(name, span: self.p.expr_spans[expr_id], :expr_id)
                             return .VImm(value: 0)
                         }
                         if self.mut_fn_value(self.fn_sig(slot), :name, span: self.p.expr_spans[expr_id]) {
@@ -12600,7 +12666,7 @@ type Codegen = shared struct {
                     let slot = self.module_fn_value(expr_id)
                     if slot != -1 {
                         if self.is_generic_sig(self.import_fn_at(slot).sig) {
-                            self.report_generic_value(self.import_fn_at(slot).name, span: self.p.expr_spans[expr_id])
+                            self.report_generic_value(self.import_fn_at(slot).name, span: self.p.expr_spans[expr_id], :expr_id)
                             return .VImm(value: 0)
                         }
                         if self.mut_fn_value(self.import_fn_at(slot).sig, name: self.import_fn_at(slot).name, span: self.p.expr_spans[expr_id]) {
@@ -14810,7 +14876,7 @@ type Codegen = shared struct {
         self.emit_load_imm("x10", value: n)
         self.emit_store("x10", base: "x9", off: 8)
         self.emit_store("x10", base: "x9", off: 16)
-        let typed = self.elem_needs_conversion(expected_elem)
+        let typed = self.elem_needs_conversion(expected_elem) or expected_elem is .KFunc(_params, _ret)
         // With no type to go to, the literal takes its first element's.
         mut rest_kind: TypeKind = .KVoid
         if expected_elem.is_void() {
@@ -19681,6 +19747,20 @@ type Codegen = shared struct {
         if self.report_attempts > self.stmt_error_mark {
             return
         }
+        if expected is .KFunc(_params, _ret) and self.bare_generic_fn(value_id) is FnRef(fn_ref) {
+            let span = self.p.expr_spans[value_id]
+            let idx = self.generic_fn_instance_for(fn_ref, :expected, :span)
+            if idx < 0 {
+                self.report_generic_value(fn_ref.name, :span, expr_id: value_id)
+                return
+            }
+            let inst = self.func_insts[idx].sig
+            let got: TypeKind = .KFunc(param_kinds: inst.param_kinds, return_kind: inst.return_kind)
+            if not self.same_kind(got, expected) {
+                self.report_error(f"error: expected `{self.kind_display(slot)}`, got `{self.kind_display(got)}`", :span)
+            }
+            return
+        }
         // For the LSP: the variant a `.V` the expected type resolves names.
         if len(self.record_path) > 0 and self.is_implicit_variant_value(value_id) and not self.is_union_kind(expected) {
             let enum_idx = self.expected_enum_idx(expected)
@@ -19930,6 +20010,13 @@ type Codegen = shared struct {
     // Returns the register holding the prepared value — the caller does
     // the actual store and is responsible for freeing the register.
     func compile_value_for_kind(self, anon value_id: int64, expected: TypeKind) -> str {
+        // A generic function going to a function type is that type's instance.
+        if expected is .KFunc(_params, _ret) and self.bare_generic_fn(value_id) is FnRef(fn_ref) {
+            let idx = self.generic_fn_instance_for(fn_ref, :expected, span: self.p.expr_spans[value_id])
+            if idx >= 0 {
+                return self.load(self.fn_value(self.func_insts[idx].label))
+            }
+        }
         if self.p.exprs[value_id] is .MatchExpr(subject, arms) {
             let val = self.compile_match_expr_for(arms, subject_id: subject, :expected, ok_wrap: false)
             return self.load(val)
@@ -20050,7 +20137,8 @@ type Codegen = shared struct {
     }
 
     func compile_store(self, dest_off: int64, kind: TypeKind, value_id: int64) -> none {
-        if self.p.exprs[value_id] is .MatchExpr(_subject, _arms) {
+        // A match, and a generic function, which the slot's type makes an instance of.
+        if self.p.exprs[value_id] is .MatchExpr(_subject, _arms) or (kind is .KFunc(_params, _ret) and self.bare_generic_fn(value_id) is FnRef(_fn_ref)) {
             let reg = self.compile_value_for_kind(value_id, expected: kind)
             self.emit_str(dest_off, :reg)
             self.pool.free_reg(reg)
@@ -26535,4 +26623,16 @@ func holds_after(anon body: regalloc.InsnBuf, anon i: int64, reg: regalloc.Reg) 
         return i + 1
     }
     return i
+}
+
+// The operator an `ops` function is, `+` for `add`.
+func operator_symbol(anon name: str) -> str {
+    let names = ["add", "sub", "mul", "div", "rem", "bit_and", "bit_or", "bit_xor", "shl", "shr", "eq", "ne", "lt", "le", "gt", "ge"]
+    let symbols = ["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", "==", "!=", "<", "<=", ">", ">="]
+    for i, n in names {
+        if n == name {
+            return symbols[i]
+        }
+    }
+    return name
 }

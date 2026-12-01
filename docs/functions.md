@@ -429,6 +429,30 @@ struct field (`h.fn(x)`) or another call (`get_fn()(x)`). It must pass
 exactly as many arguments as the function type has parameters, since a
 function type carries no defaults.
 
+### Operators as functions
+
+An operator in parentheses is a function of its two operands: `(+)`, `(-)`,
+`(*)`, `(/)`, `(%)`, `(&)`, `(|)`, `(^)`, `(<<)`, `(>>)`, `(==)`, `(!=)`,
+`(<)`, `(<=)`, `(>)` and `(>=)`. It goes where a function type says what its
+operands are, such as a parameter's:
+
+<!-- kod: import "arrays" -->
+```kod
+let product = arrays.reduce([2, 3, 7], start: 1, with: (*))      // 42
+let joined = arrays.reduce(["a", "b"], start: "", with: (+))     // "ab"
+let below: func(int64, int64) -> bool = (<)
+```
+
+Each is a generic function of the `ops` module, which needn't be imported
+for this: `(+)` is `ops.add`, and the others are `sub`, `mul`, `div`, `rem`,
+`bit_and`, `bit_or`, `bit_xor`, `shl`, `shr`, `eq`, `ne`, `lt`, `le`, `gt`
+and `ge`, each `func name[T](anon a: T, anon b: T)` giving a `T` (a `bool`
+for the comparisons). So an operator works on any type that has it,
+including a struct's own `op_add` and the rest (see
+[Operators](structs.md#operators)). Where no function type says
+what `T` is, as in `let f = (+)`, it is an error; write `ops.add[int64]`
+there.
+
 ## Closures
 
 A function literal can read the locals and parameters in force where it's
@@ -641,9 +665,12 @@ print(repeater("ab")(3))     // ["ab", "ab", "ab"]
 ### Limits
 
 - A generic function is a value once it has its type arguments, as in
-  `let f = first[int64]` or `sorted_by(xs, less: before[T])`. Without them,
-  `let f = first` is an error, and they aren't inferred from where the value
-  goes. A value's type arguments must fit on one: `pair[A, B]` is only read as
+  `let f = first[int64]`, or where a function type gives them: an argument
+  for a parameter of a function type, as in `sorted_by(xs, less: before)`,
+  or a `let` with a function type. They are worked out from that type's
+  parameters and result as from a call's arguments. Without either,
+  `let f = first` is an error, and so is one among an array literal's
+  elements, which don't get them from the array's type. A value's type arguments must fit on one: `pair[A, B]` is only read as
   a call, so wrap a call of it in a function literal.
 - Only top-level functions can be generic. A method can use its struct's type
   parameters but can't declare its own, and neither can an interface method, a
