@@ -133,6 +133,21 @@ else:
 
 Formatting a formatted file changes nothing.
 
+### `kod lsp`
+
+Run the language server, `tools/lsp.kod`, which an editor starts and talks to
+over stdin and stdout ([Editors](install.md#editors)). It brings the toolchain
+up to date as the other commands do, then builds the server into
+`build/apps/lsp/lsp` in the checkout when that is out of date (from the cache,
+some 0.1 s, when nothing changed), and becomes it, in the checkout, wherever it
+was started. Anything the build prints goes to stderr, which editors log, as
+stdout is the server's.
+
+The server compiles each open file as `kod check` would, with the standard
+library from the checkout and the file's `import "./name"` modules from beside
+it, and answers with its errors, the type under the cursor (hover), where a
+function is declared (go to definition) and completions after `.`.
+
 ## Build outputs
 
 | Path | Description |

@@ -22,6 +22,11 @@ let SESSION_WAIT_MS: int64 = 30000
 
 // ── Processes ─────────────────────────────────────────────────────────────────
 
+// The checkout's absolute path, the working directory of the tests.
+func checkout() -> str {
+    return process.run(["pwd"]).stdout.trim()
+}
+
 // The scratch directory of this test's process.
 func scratch() -> str {
     return f"build/tmp_lsp_{libc.getpid()}"
@@ -106,18 +111,23 @@ func write_bounded(anon fd: posix.Fd, anon data: str, deadline: int64) -> bool {
 }
 
 // What the server writes to stdout when it reads `input`, none (and the test
-// fails) if it doesn't exit 0 within SESSION_WAIT_MS.
-func run_server(anon input: str) -> str? {
-    let base = scratch()
+// fails) if it doesn't exit 0 within SESSION_WAIT_MS. It is SERVER, or
+// `command` started in `dir`.
+func run_server(anon input: str, command: str = "", dir: str = ".") -> str? {
+    let base = f"{checkout()}/{scratch()}"
     process.run(["mkdir", "-p", base])
     if io.write_file(f"{base}/in", input) != 0 {
         fail(f"cannot write {base}/in")
         process.run(["rm", "-rf", base])
         return none
     }
-    let script = "exec \"$1\" <\"$2/in\" >\"$2/out\" 2>\"$2/err\""
+    mut program = f"exec \"{checkout()}/{SERVER}\""
+    if len(command) > 0 {
+        program = command
+    }
+    let script = f"cd \"$1\" && {program} <\"$2/in\" >\"$2/out\" 2>\"$2/err\""
     mut status = -1
-    match process.start(["sh", "-c", script, "sh", SERVER, base]) {
+    match process.start(["sh", "-c", script, "sh", dir, base]) {
         Ok(child) -> status = wait_bounded(child, ms: SESSION_WAIT_MS, what: "the server")
         Err(e) -> fail(f"start {SERVER}: {e.to_str()}")
     }
@@ -581,6 +591,62 @@ test "the server builds" {
         fail(f"kod build tools/lsp.kod: status {status}\n{built}")
     }
     assert io.is_file(SERVER)
+}
+
+test "kod lsp serves a project outside the checkout" {
+    // Started by `kod lsp` in a project's directory, the server finds the
+    // standard library in the checkout and the project's modules beside the
+    // file, and its locations in the standard library are absolute.
+    let dir = f"{checkout()}/build/tmp_lsp_project_{libc.getpid()}"
+    process.run(["mkdir", "-p", f"{dir}/lib"])
+    io.write_file(f"{dir}/lib/greet.kod", lines([
+        "func greet(anon who: str) -> str {",
+        "  return f\"hello {who}\"",
+        "}",
+    ]))
+    let source = lines([
+        "import \"regex\"",
+        "import \"./lib/greet\"",
+        "func main() -> int64 {",
+        "  let ok = regex.compile(\"a+\") is Ok(_)",
+        "  print(greet.greet(\"x\"))",
+        "  return 0",
+        "}",
+    ])
+    let uri = f"file://{dir}/main.kod"
+    let messages = [
+        initialize(),
+        did_open(uri, text: source),
+        request(2, "textDocument/definition", params: at_position(uri, line: 3, character: 18)),
+        request(3, "textDocument/definition", params: at_position(uri, line: 4, character: 15)),
+        shutdown(4),
+        exit_message(),
+    ]
+    let command = f"exec perl -e 'alarm 120; exec @ARGV' \"{checkout()}/build/apps/kod/kod\" lsp"
+    let raw = run_server(frames(messages), :command, :dir)
+    process.run(["rm", "-rf", dir])
+    let Some(out) = raw else {
+        return
+    }
+    // Nothing but the protocol on stdout.
+    assert out.starts_with("Content-Length:")
+    let responses = parse_frames(out)
+    let diags = published(responses)
+    assert len(diags) == 1
+    if len(diags) == 1 {
+        let found = items(diags[0].get("params").get("diagnostics"))
+        if not no_diagnostics(found) {
+            fail(json.array_of(found).emit())
+        }
+    }
+    let in_stdlib = text(response(responses, 2).get("result").get("uri"))
+    if in_stdlib != f"file://{checkout()}/stdlib/regex.kod" {
+        fail(in_stdlib)
+    }
+    let in_project = text(response(responses, 3).get("result").get("uri"))
+    if in_project != f"file://{dir}/lib/greet.kod" {
+        fail(in_project)
+    }
 }
 
 // ── The session ───────────────────────────────────────────────────────────────

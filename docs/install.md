@@ -71,6 +71,16 @@ project in the working directory:
   directory, so the paths it opens are the project's.
 - **Errors** name the project's files by their full paths.
 
+## Editors
+
+`kod lsp` is a language server: errors as you type, hover, go to definition
+and completion ([`kod lsp`](cli.md#kod-lsp)). An editor starts it with the
+`kod` on your `PATH`, so it works in any project and is rebuilt when the
+checkout changes.
+
+An editor that speaks LSP needs the command `kod lsp` for files ending
+in `.kod`.
+
 ## Linking
 
 `link.cfg` at the repository root says how programs are linked: the `clang` command and the C files and Kod modules every program contains. Nothing in it is specific to one machine, so most machines never touch it. One that needs something else (a Homebrew LLVM `clang` first on `PATH` that does not find the SDK, an unusual SDK) puts the names it changes in `link.local.cfg` next to it (only names `link.cfg` sets), for example:
