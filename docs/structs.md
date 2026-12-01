@@ -173,7 +173,8 @@ call. A struct without `init` is built from its fields as described above.
 
 A [generic struct](#generic-structs) may declare `init` too. It returns the
 struct with its own type parameters, `Range[T]` or `Range[T] or Error`, and is
-called with the type arguments spelled out as for any construction of one:
+called with the type arguments spelled out, or without them when its
+arguments say what they are (`try Range(lo: 2, hi: 9)`):
 
 <!-- kod:
 type Backwards = struct {
@@ -432,8 +433,14 @@ let p: Pair[str, int64] = Pair[str, int64](first: "hello", second: 42)
 let q = p.swap()    // Pair[int64, str]
 ```
 
-Construction always spells the type arguments; a bare `Pair(...)` is an
-error.
+Construction may leave the type arguments out when the arguments say what
+they are, as a call says a generic function's (see
+[Inference](functions.md#inference)): `Pair(first: "hello", second: 42)` is a
+`Pair[str, int64]`, from the fields' types. A struct with an
+[`init`](#custom-constructors) is worked out through its parameters instead,
+so `Counter(words)` is a `Counter[str]` when `init` takes a `[T]`. When they
+don't settle, as for `Pair[str, int64]()` with no arguments to go by, spell
+them; a bare `Pair()` is an error then.
 
 A method of an instance is compiled for its type arguments when something
 uses it: a call, an operator or other syntax that calls it, or the instance

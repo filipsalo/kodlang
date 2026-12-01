@@ -18351,8 +18351,12 @@ type Codegen = shared struct {
             return self.ctor_kind(enum2)
         }
         if self.p.exprs[callee_lhs] is .Ident(maybe_mod) and self.is_import_alias(maybe_mod) {
-            let struct_idx = self.qualified_idx(maybe_mod, name: method_name, what: 0)
-            if struct_idx >= 0 {
+            let named_struct = self.qualified_idx(maybe_mod, name: method_name, what: 0)
+            if named_struct >= 0 {
+                let struct_idx = self.ctor_instance(named_struct, :args, span: self.p.expr_spans[callee_rhs])
+                if struct_idx < 0 or len(self.structs[struct_idx].type_param_names) > 0 {
+                    return .KUnknown
+                }
                 let init_idx = self.custom_init(struct_idx)
                 if init_idx >= 0 {
                     return self.structs[struct_idx].methods[init_idx].sig.return_kind
@@ -18715,9 +18719,10 @@ type Codegen = shared struct {
                             return self.infer_kind(args[0].value).array_elem()
                         }
                         // Struct or enum constructor: TypeName(...)
-                        let struct_idx = self.find_struct_idx(name)
-                        if struct_idx >= 0 {
-                            if len(self.structs[struct_idx].type_param_names) > 0 {
+                        let named_struct = self.find_struct_idx(name)
+                        if named_struct >= 0 {
+                            let struct_idx = self.ctor_instance(named_struct, :args, span: self.p.expr_spans[callee])
+                            if struct_idx < 0 or len(self.structs[struct_idx].type_param_names) > 0 {
                                 return .KUnknown
                             }
                             let init_idx = self.custom_init(struct_idx)
@@ -20593,7 +20598,67 @@ type Codegen = shared struct {
         }
     }
 
+    // The struct `Name(args)` builds: `struct_idx` itself, or for a generic
+    // struct written without type arguments, the instance they settle to from
+    // the arguments, as a generic function's from a call's: through `init`'s
+    // parameters when the struct declares it, else through the fields the
+    // arguments are labelled with. -1 when they don't all settle.
+    func ctor_instance(self, anon struct_idx: int64, args: [ast.CallArg], span: ast.Span) -> int64 {
+        let st = self.structs[struct_idx]
+        let names = st.type_param_names
+        if len(names) == 0 {
+            return struct_idx
+        }
+        let no_kinds: [TypeKind] = []
+        let none_str: [str] = []
+        let no_ids: [int64] = []
+        let sig = SigInfo(param_kinds: no_kinds, param_labels: none_str, param_names: none_str, return_kind: .KUnknown, param_default_exprs: no_ids, src_p: st.src_p, type_params: names)
+        let bound = SettledArgs(kinds: [])
+        for _name in names {
+            bound.kinds += [.KUnknown]
+        }
+        mut by_init = false
+        if st.method_idx.get("init") is Some(mi) {
+            let method = st.methods[mi]
+            if method.decl_id >= 0 and (len(st.src_p.func_decls[method.decl_id].params) == 0 or st.src_p.func_decls[method.decl_id].params[0].name != "self") {
+                let decl = st.src_p.func_decls[method.decl_id]
+                by_init = true
+                let plan = self.plan_call(args, param_labels: method.sig.param_labels, param_defaults: method.sig.param_default_exprs, skip: 0, call_name: st.name)
+                for i, param in decl.params {
+                    let ai = plan.slots[i]
+                    if ai >= 0 and not self.lacks_own_type(args[ai].value) {
+                        self.settle_type_params(param.typ, kind: self.infer_kind(args[ai].value), :sig, :bound)
+                    }
+                }
+            }
+        }
+        if not by_init {
+            for arg in args {
+                for f in st.fields {
+                    if f.name == arg.label and not self.lacks_own_type(arg.value) {
+                        self.settle_type_params(f.type_expr, kind: self.infer_kind(arg.value), :sig, :bound)
+                    }
+                }
+            }
+        }
+        mut spans: [ast.Span] = []
+        for kind in bound.kinds {
+            if kind is .KUnknown {
+                return -1
+            }
+            spans += [span]
+        }
+        return self.instantiate_struct(bound.kinds, template_idx: struct_idx, arg_spans: spans, whole: span)
+    }
+
     func compile_struct_construct(self, anon field_args: [ast.CallArg], struct_idx: int64, span: ast.Span) -> Val {
+        // A generic struct without type arguments: the instance the arguments give.
+        if len(self.structs[struct_idx].type_param_names) > 0 {
+            let inst = self.ctor_instance(struct_idx, args: field_args, :span)
+            if inst >= 0 and inst != struct_idx {
+                return self.compile_struct_construct(field_args, struct_idx: inst, :span)
+            }
+        }
         // Built in the frame slots a push asked for, when this is its literal.
         mut dest = 0
         if self.flat_dest_expr >= 0 and self.flat_dest_expr == self.last_expr and self.flat_dest_idx == struct_idx and self.flat_dest_path == self.p.path {
