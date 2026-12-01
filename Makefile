@@ -12,7 +12,9 @@
 #                         *_test.kod with tools/run_tests.kod: in parallel, then
 #                         the serial ones one at a time
 #   make fmt-check        kod fmt --check on every tracked .kod file but FMT_SKIP
-#   make editors-check    the Zed extension's highlight queries are the grammar's
+#   make editors-check    the Zed extension's highlight queries are the grammar's,
+#                         and the grammar parses every tracked .kod file (when
+#                         the tree-sitter command is installed)
 #   make gates            make fmt-check, make test, then make test again with
 #                         a poisoned runtime (-DRC_POISON); run before committing
 #   make selfhost-check   fixed point: stage1 compiles the compiler (stage2),
@@ -336,10 +338,20 @@ FMT_SKIP := tests/unit/match_negative_literal_test.kod tests/dep_parse_error_dep
 fmt-check: kod
 	@$(KOD_APP)/kod fmt --check $(filter-out $(FMT_SKIP),$(shell git ls-files '*.kod'))
 
-# The Zed extension carries a copy of the grammar's highlight queries.
+# The Zed extension carries a copy of the grammar's highlight queries. The
+# grammar must parse every tracked .kod file but TS_SKIP (deliberately broken).
+TS_SKIP := tests/dep_parse_error_dep.kod
 editors-check:
 	@cmp -s editors/tree-sitter-kod/queries/highlights.scm editors/zed/languages/kod/highlights.scm || \
 	    { echo "editors-check: editors/zed/languages/kod/highlights.scm differs from editors/tree-sitter-kod/queries/highlights.scm" >&2; exit 1; }
+	@if command -v tree-sitter >/dev/null; then \
+	    mkdir -p build && \
+	    git ls-files '*.kod' | grep -vxF $(addprefix -e ,$(TS_SKIP)) | sed 's|^|$(CURDIR)/|' > build/ts_files.txt && \
+	    cd editors/tree-sitter-kod && tree-sitter generate && \
+	    if tree-sitter parse -q --paths $(CURDIR)/build/ts_files.txt 2>/dev/null | grep -E 'ERROR|MISSING' >&2; then \
+	        echo "editors-check: the tree-sitter grammar fails on the files above" >&2; exit 1; fi; \
+	    tree-sitter test >/dev/null || { echo "editors-check: tree-sitter test fails" >&2; exit 1; }; \
+	fi
 
 POISON_CFLAGS := -target arm64-apple-darwin -I stdlib -O2 -DRC_POISON
 gates:

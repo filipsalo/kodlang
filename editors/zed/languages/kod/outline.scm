@@ -17,6 +17,10 @@
   "interface" @context
   name: (_) @name) @item
 
+(interface_method
+  "func" @context
+  name: (_) @name) @item
+
 (type_alias
   "type" @context
   name: (_) @name) @item
@@ -24,3 +28,14 @@
 (test_declaration
   "test" @context
   name: (_) @name) @item
+
+; Module-level constants and variables.
+(source_file
+  (let_declaration
+    "let" @context
+    name: (_) @name) @item)
+
+(source_file
+  (mut_declaration
+    "mut" @context
+    name: (_) @name) @item)

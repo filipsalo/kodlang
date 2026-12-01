@@ -23,37 +23,24 @@ flow picks the grammar up; see your editor's tree-sitter docs.
 
 ## Coverage notes
 
-What works (all checked against the in-tree compiler sources):
+The grammar follows `stdlib/kod/lexing.kod` and `stdlib/kod/parsing.kod`.
+Every tracked `.kod` file in the repository parses without an error node,
+except fixtures that are meant not to parse.
 
-- All top-level decls: imports, externs, free functions, structs (with
-  generic type parameters and default field values), enums (with generic
-  type parameters), interfaces, type aliases, `test` blocks.
-- Statements: `let`, `mut name = …`, `let .Pat(...) = ... else`,
-  assignments + `+=`, `if`/`else if`/`else`, `for cond`, `for x in xs`,
-  `match`, `throw`, `try`, `must`, `assert`, `break`, `continue`,
-  `return [expr]`.
-- Expressions: binary ops with realistic precedence, field access,
-  indexing, slicing, calls (with labeled args + `:name` shorthand),
-  array literals, f-string interpolation, char literals, implicit-variant
-  references (`.Foo`).
-- Parameters: `anon`, `mut`, Swift-style `label name: type` split.
-- Types: named, generic, array, optional, `T or Error`.
+Newlines end statements, declarations, struct fields and match arms, as
+in Kod: a newline is a token where something can end, and whitespace
+elsewhere (inside brackets, after an operator). There is no external
+scanner.
 
-Known limitations — would need an external scanner or a heavier rewrite:
+Simplifications, to keep `src/parser.c` under 500 KB:
 
-- **Triple-quoted strings** (`"""..."""`, `f"""..."""`) aren't matched —
-  tree-sitter regex has no look-ahead, so detecting the closing triple
-  requires C-side scanning. They parse as a sequence of broken
-  single-quoted strings; tree-sitter recovers and the rest of the file
-  highlights fine.
-- **Single-statement match arms** with greedy bodies sometimes chain into
-  the next arm (`.A -> x` followed by `.B` is parsed as `.A -> x.B`).
-  Block bodies (`.A -> { x }`) avoid this entirely and are the common
-  shape in real code anyway.
-- Pattern bindings vs expression args inside `.Variant(...)` aren't
-  distinguished in the parse tree — both look like a call on an
-  implicit-variant callee. Highlighting doesn't need the distinction.
-
-The grammar's intentionally GLR-friendly: where two parses are equally
-valid (e.g. struct construction vs function call), it picks one and moves
-on rather than declaring a conflict.
+- A match arm's pattern is parsed as an expression (`.V(a, b)` is a call on
+  an implicit variant, `.A | .B` a binary `|`). An arm that shares its
+  line with the arm before it (`{ Some(v) -> v  none -> 0 }`) can only
+  start with `else`, `none`, an integer or `Name(...)`.
+- `|`, `^`, `&`, `<<` and `>>` share one precedence level, as do `and` and
+  `or` (which Kod doesn't let mix without parentheses).
+- `"""..."""`, raw `r"..."` and bytes `b"..."` strings are single
+  `string_literal` tokens (no escape nodes inside).
+- An `if` is an `if_expression`, as a statement too (in an
+  `expression_statement`); its `else` must follow the `}` on the same line.

@@ -4,6 +4,9 @@
 ; @function.method vs @function.call, @type.builtin vs @type) so a
 ; theme can give each its own shade — themes that don't distinguish
 ; the subgroups fall back to the parent (@keyword, @function, @type).
+;
+; Within a file, an earlier pattern wins over a later one for the same
+; node, so the specific patterns come before the general ones.
 
 ; ── Comments ───────────────────────────────────────────────────────
 (line_comment) @comment
@@ -21,9 +24,10 @@
 [
   "for"
   "in"
+  "step"
+  "break"
+  "continue"
 ] @keyword.repeat
-(break_statement) @keyword.repeat
-(continue_statement) @keyword.repeat
 
 [
   "throw"
@@ -43,6 +47,7 @@
 [
   "and"
   "or"
+  "not"
   "is"
 ] @keyword.operator
 
@@ -50,7 +55,16 @@
   "mut"
   "anon"
   "extern"
+  "shared"
+  "weak"
 ] @keyword.modifier
+
+; `spawn`, with its `worker` / `detached`, `select` and `yield`.
+[
+  "spawn"
+  "select"
+  "yield"
+] @keyword.coroutine
 
 ; Catch-all for the few keywords that don't fit a finer bucket.
 [
@@ -60,23 +74,26 @@
 ] @keyword
 
 ; ── Operators & punctuation ────────────────────────────────────────
+; `operator` covers `== != < <= > >=`, `<< >>`, `* / %` and the
+; compound assignments `+= -= ...`.
+(operator) @operator
+
 [
   "="
-  "+="
   "+"
   "-"
-  "*"
-  "/"
-  "%"
-  "=="
-  "!="
-  "<"
-  "<="
-  ">"
-  ">="
+  "|"
+  "^"
+  "&"
+  ".."
+  "..="
 ] @operator
 
+; `x?`, `x? or d`, `x?.f`
+(unwrap_expression "?" @operator)
+
 "->" @punctuation.special
+(variadic_parameter) @punctuation.special
 
 [
   "("
@@ -96,8 +113,10 @@
 
 ; ── Literals ───────────────────────────────────────────────────────
 (integer_literal) @number
-(boolean_literal) @constant.builtin
+(float_literal) @number.float
+(boolean_literal) @boolean
 (none_literal) @constant.builtin
+; Also `"""..."""`, raw `r"..."` and bytes `b"..."`.
 (string_literal) @string
 (fstring_literal) @string
 (char_literal) @character
@@ -110,6 +129,8 @@
 ; and the interpolation reads as code.
 (fstring_interpolation "{" @punctuation.special)
 (fstring_interpolation "}" @punctuation.special)
+(fstring_interpolation ":" @punctuation.special)
+(format_spec) @string.special
 
 ; ── Type declarations ──────────────────────────────────────────────
 (type_alias name: (identifier) @type.definition)
@@ -117,9 +138,10 @@
 (enum_declaration name: (identifier) @type.definition)
 (interface_declaration name: (identifier) @type.definition)
 
-; Generic type parameters (the `T, E` in `type Result[T, E] = …`) get
-; their own subgroup — they're declared types, but distinguishable from
-; full type definitions and from references to them in the body.
+; Generic type parameters (the `T, E` in `type Result[T, E] = …` and
+; `func map[T, U](…)`) get their own subgroup — they're declared types,
+; but distinguishable from full type definitions and from references to
+; them in the body.
 (type_parameters (identifier) @type.parameter)
 
 ; ── Type references ────────────────────────────────────────────────
@@ -130,23 +152,39 @@
   (identifier) @module
   "."
   (identifier) @type)
+(generic_type
+  (identifier) @module
+  "."
+  (identifier) @type)
 
 ; Builtin primitive types render in a distinct shade from user types
 ; in most themes — captured by predicate against the bare name.
 ((named_type (identifier) @type.builtin)
-  (#match? @type.builtin "^(int64|str|bool|none)$"))
+  (#match? @type.builtin "^(int64|float64|str|bool|bytes)$"))
+(named_type "none" @type.builtin)
 
 (named_type (identifier) @type)
 (generic_type (identifier) @type)
 
+; `T or Error`: the error half is a type too.
+(throws_type error: (identifier) @type)
+
 ; ── Function & method declarations ─────────────────────────────────
-; Method declarations live inside a struct body; tag them differently
-; from free functions so themes can colour the dispatch surface.
+; Method declarations live inside a struct or enum body; tag them
+; differently from free functions so themes can colour the dispatch
+; surface.
 (struct_body
+  (function_declaration name: (identifier) @function.method))
+(enum_body
   (function_declaration name: (identifier) @function.method))
 
 (function_declaration name: (identifier) @function)
-(extern_declaration name: (identifier) @function)
+(extern_declaration
+  "func"
+  name: (identifier) @function)
+(extern_declaration
+  "let"
+  name: (identifier) @variable)
 (interface_method name: (identifier) @function.method)
 
 ; ── Function & method call sites ───────────────────────────────────
@@ -171,15 +209,27 @@
   (#match? @module "^[a-z]")
   (#match? @function.call "^[a-z]"))
 
+; `Point(x: 1)`, `Some(v)`, `Ok(x)`: a capitalized callee builds a
+; value of a type or a variant, and a pattern of one in a match arm.
+((call_expression
+  callee: (identifier) @constructor)
+  (#match? @constructor "^[A-Z]"))
+
 ; Builtins surfaced by the stdlib — colour them as functions but with
 ; a builtin shade. Keep this list tight; it's the user-visible global
 ; namespace, not every stdlib function.
 ((call_expression
   callee: (identifier) @function.builtin)
-  (#match? @function.builtin "^(print|print_int|len|hash|str|fail)$"))
+  (#match? @function.builtin "^(print|len|hash|str|min|max|panic|fail)$"))
 
 (call_expression
   callee: (identifier) @function.call)
+
+; A bare capitalized name as a pattern: a type pattern (`str`, `Foo`)
+; or a variant of an imported enum.
+((match_arm
+  pattern: (identifier) @type)
+  (#match? @type "^[A-Z]"))
 
 ; ── `self` ─────────────────────────────────────────────────────────
 ; The implicit method receiver. Themes typically render this with the
@@ -198,17 +248,26 @@
 ; ── Struct & enum bits ─────────────────────────────────────────────
 (struct_field name: (identifier) @property)
 (enum_variant name: (identifier) @constructor)
-(enum_variant_field name: (identifier) @property)
+(enum_variant_field first: (identifier) @property)
+(enum_variant_field second: (identifier) @property)
 (implicit_variant name: (identifier) @constructor)
 
 ; Labelled call arguments — `name: value` and `:name` shorthand. The
 ; label IS the receiving parameter's name as written in the called
 ; function, so colour it the same as a parameter declaration.
 (call_argument label: (identifier) @variable.parameter)
+(call_argument_default label: (identifier) @variable.parameter)
 
-; Field access on the right of `.` — `obj.field`. Method calls win
-; first via the earlier rule; what's left here is a real field read.
+; Field access on the right of `.` — `obj.field`, `pair.0`. Method
+; calls win first via the earlier rule; what's left here is a real
+; field read.
 (field_expression name: (identifier) @variable.member)
+(field_expression name: (tuple_index) @variable.member)
+
+; ── Loop labels ────────────────────────────────────────────────────
+(labeled_statement label: (identifier) @label)
+(break_statement label: (identifier) @label)
+(continue_statement label: (identifier) @label)
 
 ; ── Imports ────────────────────────────────────────────────────────
 ; `import "mod" { Foo, Bar }` — the selected items are almost always
