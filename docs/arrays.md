@@ -323,6 +323,8 @@ take is an error (see [Generic functions](functions.md#checking)).
 | Function | Gives |
 |----------|-------|
 | `sum(xs)`, `sum_floats(xs)` | what `int64`s, or `float64`s, come to; 0 for none |
+| `product(xs)`, `product_floats(xs)` | the `int64`s, or `float64`s, multiplied; 1 for none (an `int64` product that overflows panics, as `*` does) |
+| `reduce(xs, start: a, with: f)` | `f(...f(f(a, xs[0]), xs[1])..., xs[n-1])`: `start`, then each element folded in, left to right; `start` for none |
 | `min(xs)`, `max(xs)` | the first of the smallest, or largest, elements by `<`; a `T?`, `none` when there are none |
 | `any(xs)`, `all(xs)` | whether one of some `bool`s, or all of them, are true |
 | `index_of(xs, x)` | where the first element `==` to `x` is; a `T?`, `none` when none is |
@@ -339,6 +341,20 @@ let words = ["pear", "fig"]
 let total = arrays.sum([len(w) for w in words])
 let longest = arrays.max([len(w) for w in words])? or 0
 assert arrays.all([w != "" for w in words])
+```
+
+`reduce` folds anything the others don't; the function takes what has been
+gathered so far and the next element, and gives the new value:
+
+<!-- kod:
+import "arrays"
+let words = ["pear", "fig"]
+-->
+```kod
+let initials = arrays.reduce(words, start: "", with: func(acc: str, w: str) -> str {
+    return acc + w[0..1]
+})
+assert initials == "pf"
 ```
 
 ## Sorting
