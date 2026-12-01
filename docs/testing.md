@@ -70,7 +70,7 @@ test "map lookup hits" {
 - `kod test <file>` builds the file and every transitively imported module that contains `test` blocks, then runs them all in one binary.
 - `kod test <dir>` walks the directory for `*_test.kod` and builds them all into one binary, with no temporary module. Each file keeps its own type names (see [Modules](modules.md#where-names-resolve)), so two test files may both declare a helper `type Pt`, and two test files may share a file name (`a/dup_test.kod` and `b/dup_test.kod`).
 - `kod test .` walks the entire project.
-- The walk skips a file with a path component below the directory that starts with `.` (worktrees under `.claude/`, editor files, scratch files such as `.kod_compile_test.kod`) and a `build` directory directly below it. (The test suite's own finder skips the dot-directories and a top-level `build/`, but not dot-files.) Only files count: a directory named `x_test.kod` is walked, not run. A match that is not a readable file (a link to nothing) stops the run with `kod test: cannot read <path>`, since a test skipped without a word reads as one that passed. `kod test <file>` takes the file named, whatever its path.
+- The walk skips a file with a path component below the directory that starts with `.` (worktrees under `.claude/`, editor files, scratch files such as `.kod_compile_test.kod`) and a `build` directory directly below it. (The test suite's own finder skips the dot-directories, a top-level `build/` and `editors/zed/grammars/`, but not dot-files.) Only files count: a directory named `x_test.kod` is walked, not run. A match that is not a readable file (a link to nothing) stops the run with `kod test: cannot read <path>`, since a test skipped without a word reads as one that passed. `kod test <file>` takes the file named, whatever its path.
 
 The aggregate exit code is 0 if every test passed, non-zero otherwise.
 
@@ -180,7 +180,7 @@ The naming convention `*_test.kod` makes them auto-discoverable by `kod test <di
 
 ## Testing the compiler itself
 
-`make test` rebuilds the toolchain, then builds and runs the test runner, `tools/run_tests.kod`, which runs every `*_test.kod` in the repository that contains `test` blocks through `kod test <file>` (skipping dot-directories and the top-level `build/`); the files of `tests/unit` run together, as one `kod test tests/unit`. A file passes when `kod test` exits 0, its summary line says all passed, and it ran at least as many tests as the file has `test` blocks. Among them:
+`make test` rebuilds the toolchain, then builds and runs the test runner, `tools/run_tests.kod`, which runs every `*_test.kod` in the repository that contains `test` blocks through `kod test <file>` (skipping dot-directories, the top-level `build/` and `editors/zed/grammars/`, where Zed checks out the repository to build the grammar); the files of `tests/unit` run together, as one `kod test tests/unit`. A file passes when `kod test` exits 0, its summary line says all passed, and it ran at least as many tests as the file has `test` blocks. Among them:
 
 - **Example programs** (`tests/examples_test.kod`): every other `tests/**/*.kod`. Trailing `// expected output:`, `// expected errors:`, `// expected stderr:`, `// expected status:` and `// expected mode:` comments say what should happen. Each one is compiled and run; `mode: skip` opts out, for a module other fixtures import.
 - **Self-hosting** (`tests/selfhost_test.kod`): the fixed-point check described in [Self-hosting](self-hosting.md#verifying-self-hosting).
