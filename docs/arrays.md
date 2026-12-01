@@ -429,3 +429,34 @@ Both are values, like arrays: a copy, `let saved = queue`, keeps what the queue
 held when it was made. `len(h)` and `h.is_empty()` say how much is in either,
 `h.values()` gives the elements as an array (a heap's in no particular order,
 a deque's front to back), which is what `for x in d` goes over.
+
+## Counters
+
+`Counter[T]` from the `counters` module counts how many times each item was
+seen, as Python's `collections.Counter` does, and gives the most common:
+
+<!-- kod: import "counters" -->
+```kod
+let words = "the cat and the hat and the bat".split(" ")
+mut seen = counters.of(words)
+seen.add("cat", times: 2)
+assert seen.count("the") == 3
+assert seen.count("dog") == 0
+assert seen.most_common(2) == [("the", 3), ("cat", 3)]
+assert len(seen) == 5 and seen.total() == 10
+```
+
+| Method | Gives |
+|--------|-------|
+| `counters.of(xs)` | a counter of the items of the array `xs` |
+| `Counter[T]()` | an empty one; `T` is a type a `Map` key can be |
+| `c.add(x, times = 1)` | adds `times` to `x`'s count (a negative `times` takes away; a count may go to 0 or below and stays) |
+| `c.add_all(xs)` | adds one for each item of `xs` |
+| `c.count(x)` | `x`'s count, 0 for an item never added |
+| `c.most_common(n)` | the `n` items with the highest counts, highest first, as `[(T, int64)]`; items with equal counts in the order they were first added; all of them when `n` is `len(c)` or more |
+| `c.items()` | every item and its count, in the order the items were first added |
+| `c.total()` | the sum of the counts |
+| `len(c)`, `c.is_empty()` | how many different items it has counted |
+
+`most_common` sorts the items by count, O(m log m) for `m` items. A counter is
+a value, like a map: `let before = seen` keeps the counts it had.
