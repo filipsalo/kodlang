@@ -451,10 +451,10 @@ a deque's front to back), which is what `for x in d` goes over.
 `Counter[T]` from the `counters` module counts how many times each item was
 seen, as Python's `collections.Counter` does, and gives the most common:
 
-<!-- kod: import "counters" -->
+<!-- kod: import "counters" { Counter } -->
 ```kod
 let words = "the cat and the hat and the bat".split(" ")
-mut seen = counters.of(words)
+mut seen = Counter(words)
 seen.add("cat", times: 2)
 assert seen.count("the") == 3
 assert seen.count("dog") == 0
@@ -464,7 +464,7 @@ assert len(seen) == 5 and seen.total() == 10
 
 | Method | Gives |
 |--------|-------|
-| `counters.of(xs)` | a counter of the items of the array `xs` |
+| `Counter(xs)` | a counter of the items of the array `xs`, a `Counter[T]` for a `[T]` |
 | `Counter[T]()` | an empty one; `T` is a type a `Map` key can be |
 | `c.add(x, times = 1)` | adds `times` to `x`'s count (a negative `times` takes away; a count may go to 0 or below and stays) |
 | `c.add_all(xs)` | adds one for each item of `xs` |
