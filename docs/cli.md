@@ -199,6 +199,13 @@ it. From that it gives:
   is a keyword. A variant is told by its enum, as the compiler resolves it:
   `.Red` by the type expected there or the value it is matched against,
   `Color.Red` by its name, so another enum's `Red` stays apart.
+- **Semantic tokens**: what each name is, as the compiler sees it, so an
+  editor can color them apart where the grammar can't: `namespace` (an
+  import), `type`, `struct`, `enum`, `interface`, `parameter`, `variable`
+  (a local or a module-level `let`/`mut`), `property` (a field), `enumMember`,
+  `function`, `method`, with the modifiers `declaration`, `readonly` (a
+  `let`), `mutable` (a `mut`) and `defaultLibrary` (a primitive type such as
+  `int64`). Names in an f-string's `{...}` count.
 - **Symbols across the project**: the functions, methods, types, enum
   variants and module-level `let`s and `mut`s of every `.kod` file in the
   editor's folder, by name (the letters typed, in order, in any case). When

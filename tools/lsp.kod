@@ -139,6 +139,8 @@ func main() -> int64 {
                     handle_prepare_rename(:id_val, params: req.get("params"))
                 } else if method == "textDocument/rename" {
                     handle_rename(:id_val, params: req.get("params"))
+                } else if method == "textDocument/semanticTokens/full" {
+                    handle_semantic_tokens(:id_val, params: req.get("params"))
                 } else if method == "workspace/symbol" {
                     handle_workspace_symbol(:id_val, params: req.get("params"))
                 } else if has_id {
@@ -1496,8 +1498,8 @@ func write_initialize_response(id_val: json.Value) -> none {
     let comp_vals: [json.Value] = [json.Value.Array(items: trigger_chars)]
     let comp_provider: json.Value = json.Value.Object(keys: comp_keys, values: comp_vals)
     let sig_provider = json.Value.Object(keys: ["triggerCharacters", "retriggerCharacters"], values: [json.array_of([json.str_value("(")]), json.array_of([json.str_value(",")])])
-    let sync_keys: [str] = ["textDocumentSync", "definitionProvider", "hoverProvider", "completionProvider", "documentFormattingProvider", "inlayHintProvider", "signatureHelpProvider", "codeActionProvider", "workspaceSymbolProvider", "documentHighlightProvider", "referencesProvider", "renameProvider"]
-    let sync_vals: [json.Value] = [json.Value.Number(value: 1), json.Value.Bool(value: true), json.Value.Bool(value: true), comp_provider, json.Value.Bool(value: true), json.Value.Bool(value: true), sig_provider, json.Value.Bool(value: true), json.Value.Bool(value: true), json.Value.Bool(value: true), json.Value.Bool(value: true), json.Value.Object(keys: ["prepareProvider"], values: [json.Value.Bool(value: true)])]
+    let sync_keys: [str] = ["textDocumentSync", "definitionProvider", "hoverProvider", "completionProvider", "documentFormattingProvider", "inlayHintProvider", "signatureHelpProvider", "codeActionProvider", "workspaceSymbolProvider", "documentHighlightProvider", "referencesProvider", "renameProvider", "semanticTokensProvider"]
+    let sync_vals: [json.Value] = [json.Value.Number(value: 1), json.Value.Bool(value: true), json.Value.Bool(value: true), comp_provider, json.Value.Bool(value: true), json.Value.Bool(value: true), sig_provider, json.Value.Bool(value: true), json.Value.Bool(value: true), json.Value.Bool(value: true), json.Value.Bool(value: true), json.Value.Object(keys: ["prepareProvider"], values: [json.Value.Bool(value: true)]), semantic_provider()]
     let caps: json.Value = json.Value.Object(keys: sync_keys, values: sync_vals)
     let info_keys: [str] = ["name", "version"]
     let info_vals: [json.Value] = [json.Value.Str(value: "kod-lsp"), json.Value.Str(value: "0.1")]
@@ -2883,4 +2885,280 @@ func scope_start(anon text: str, offset: int64) -> int64 {
         }
     }
     return start
+}
+
+// ── Semantic tokens ───────────────────────────────────────────────────────────
+
+let TOKEN_TYPES: [str] = ["namespace", "type", "struct", "enum", "interface", "parameter", "variable", "property", "enumMember", "function", "method"]
+let TOKEN_MODIFIERS: [str] = ["declaration", "readonly", "mutable", "defaultLibrary"]
+let PRIMITIVE_TYPES: [str] = ["int64", "str", "bool", "float64", "bytes", "none"]
+
+func semantic_provider() -> json.Value {
+    mut types: [json.Value] = []
+    for t in TOKEN_TYPES {
+        types += [json.str_value(t)]
+    }
+    mut modifiers: [json.Value] = []
+    for m in TOKEN_MODIFIERS {
+        modifiers += [json.str_value(m)]
+    }
+    let legend = json.Value.Object(keys: ["tokenTypes", "tokenModifiers"], values: [json.array_of(types), json.array_of(modifiers)])
+    return json.Value.Object(keys: ["legend", "full"], values: [legend, json.Value.Bool(value: true)])
+}
+
+// A name and what it is: an index into TOKEN_TYPES, and TOKEN_MODIFIERS bits.
+type SemanticToken = struct {
+    start: int64
+    length: int64
+    kind: int64
+    modifiers: int64
+}
+
+// Every name in `text`: its identifier tokens and the names in the `{...}`
+// of its f-strings, by where each starts.
+func all_names(anon text: str) -> [(int64, str)] {
+    mut out: [(int64, str)] = []
+    for t in lexing.Lexer(source: text, pos: 0, start: 0).lex() {
+        if t.kind is .Identifier {
+            out += [(t.start, t.value)]
+        } else if t.kind is .FStringLit {
+            mut depth = 0
+            mut i = t.start
+            for i < t.end {
+                let ch = text[i]
+                if ch == '\\' {
+                    i += 2
+                    continue
+                }
+                if ch == '{' {
+                    depth += 1
+                } else if ch == '}' and depth > 0 {
+                    depth -= 1
+                } else if depth > 0 and is_ident_char(ch) and not (ch >= '0' and ch <= '9') and (i == 0 or not is_ident_char(text[i - 1])) {
+                    mut end = i
+                    for end < len(text) and is_ident_char(text[end]) {
+                        end += 1
+                    }
+                    let word = text[i..end]
+                    if lexing.keyword_kind(word) is none {
+                        out += [(i, word)]
+                    }
+                    i = end
+                    continue
+                }
+                i += 1
+            }
+        }
+    }
+    return out
+}
+
+// The starts of the names of the variants the enums declared in `text`, whose
+// names start at `enum_starts`, declare: names that start a line in an enum's
+// braces.
+func variant_decls(anon text: str, enum_starts: [int64]) -> Map[int64, bool] {
+    mut out: Map[int64, bool] = Map[int64, bool]()
+    let tokens = lexing.Lexer(source: text, pos: 0, start: 0).lex()
+    for i, t in tokens {
+        if not arrays.contains(enum_starts, t.start) {
+            continue
+        }
+        mut j = i
+        for j < len(tokens) and not (tokens[j].kind is .OpenCurly) {
+            j += 1
+        }
+        mut depth = 0
+        for j < len(tokens) {
+            let k = tokens[j].kind
+            if k is .OpenCurly or k is .OpenParen or k is .OpenBracket {
+                depth += 1
+            } else if k is .CloseCurly or k is .CloseParen or k is .CloseBracket {
+                depth -= 1
+                if depth == 0 {
+                    break
+                }
+            } else if depth == 1 and k is .Identifier and (tokens[j - 1].kind is .EOL or tokens[j - 1].kind is .OpenCurly) {
+                out[tokens[j].start] = true
+            }
+            j += 1
+        }
+    }
+    return out
+}
+
+func token_type(anon name: str) -> int64 {
+    for i, t in TOKEN_TYPES {
+        if t == name {
+            return i
+        }
+    }
+    return -1
+}
+
+// What each name of the open document is, in order.
+func semantic_tokens(anon uri: str, text: str) -> [SemanticToken] {
+    let path = uri_to_path(uri)
+    let cg = compile_or_cached(:uri)
+    let declaration = 1
+    let readonly = 2
+    let mutable = 4
+    let default_library = 8
+    // The parameters, and which are `mut`; the locals `mut` declares.
+    mut params: Map[int64, bool] = Map[int64, bool]()
+    if cached_parser is parsing.Parser(p) {
+        for fd in p.func_decls {
+            for param in fd.params {
+                if param.name_start >= 0 {
+                    params[param.name_start] = param.mutable
+                }
+            }
+        }
+    }
+    let tokens = lexing.Lexer(source: text, pos: 0, start: 0).lex()
+    mut muts: Map[int64, bool] = Map[int64, bool]()
+    for i, t in tokens {
+        if t.kind is .KwMut and i + 1 < len(tokens) and tokens[i + 1].kind is .Identifier {
+            muts[tokens[i + 1].start] = true
+        }
+    }
+    // The declarations of this file, by where their names start.
+    mut decls: Map[int64, int64] = Map[int64, int64]()
+    for i, n in cg.func_names {
+        if cg.func_def_paths[i] == path {
+            decls[cg.func_def_spans[i].start] = token_type("function")
+        }
+    }
+    mut enum_starts: [int64] = []
+    for st in cg.structs {
+        if st.def_path == path {
+            decls[st.def_span.start] = token_type("struct")
+            for f in st.fields {
+                decls[f.name_span.start] = token_type("property")
+            }
+            for m in st.methods {
+                if m.decl_id >= 0 {
+                    decls[st.src_p.func_decls[m.decl_id].name_span.start] = token_type("method")
+                }
+            }
+        }
+    }
+    for e in cg.enums {
+        if e.def_path == path and e.template_idx < 0 {
+            decls[e.def_span.start] = token_type("enum")
+            enum_starts += [e.def_span.start]
+            for m in e.methods {
+                if m.decl_id >= 0 {
+                    decls[e.src_p.func_decls[m.decl_id].name_span.start] = token_type("method")
+                }
+            }
+        }
+    }
+    for at, _yes in variant_decls(text, :enum_starts) {
+        decls[at] = token_type("enumMember")
+    }
+    mut functions: Map[str, bool] = Map[str, bool]()
+    for n in cg.func_names {
+        functions[n] = true
+    }
+    mut aliases: Map[str, bool] = Map[str, bool]()
+    for a in cg.import_local {
+        aliases[a] = true
+    }
+    mut out: [SemanticToken] = []
+    for (start, word) in all_names(text) {
+        let length = len(word)
+        let after_dot = start > 0 and text[start - 1] == '.'
+        let before_dot = start + length < len(text) and text[start + length] == '.'
+        mut kind = -1
+        mut bits = 0
+        if cached_refs.get(start) is int64(local) {
+            if local == start {
+                bits = bits | declaration
+            }
+            if params.get(local) is bool(is_mut) {
+                kind = token_type("parameter")
+                if is_mut {
+                    bits = bits | mutable
+                } else {
+                    bits = bits | readonly
+                }
+            } else {
+                kind = token_type("variable")
+                if muts.contains(local) {
+                    bits = bits | mutable
+                } else {
+                    bits = bits | readonly
+                }
+            }
+        } else if decls.get(start) is int64(declared) {
+            kind = declared
+            bits = declaration
+        } else if cg.recorded_variants.contains(start) {
+            kind = token_type("enumMember")
+        } else if after_dot {
+            // The compiler records `a.b` at `b` (key 1) and a call `a.b()` at
+            // `b` (key 2); a module's names are its functions and types.
+            let qualifier = qualifier_before_dot(source: text, offset: start)
+            if cg.recorded_kinds.contains(start * 4 + 1) {
+                kind = token_type("property")
+            } else if aliases.contains(qualifier) {
+                let type_ref = buffer_type(:cg, :qualifier, :word)
+                if type_ref >= 0 {
+                    kind = [token_type("struct"), token_type("enum"), token_type("interface"), token_type("type")][type_ref % 4]
+                } else {
+                    kind = token_type("function")
+                }
+            } else if cg.recorded_kinds.contains(start * 4 + 2) or (start + length < len(text) and text[start + length] == '(') {
+                kind = token_type("method")
+            }
+        } else if before_dot and aliases.contains(word) {
+            kind = token_type("namespace")
+        } else if arrays.contains(PRIMITIVE_TYPES, word) {
+            kind = token_type("type")
+            bits = default_library
+        } else if functions.contains(word) {
+            kind = token_type("function")
+        } else {
+            let type_ref = buffer_type(:cg, qualifier: "", :word)
+            if type_ref >= 0 {
+                kind = [token_type("struct"), token_type("enum"), token_type("interface"), token_type("type")][type_ref % 4]
+            }
+        }
+        if kind >= 0 {
+            out += [SemanticToken(:start, :length, :kind, modifiers: bits)]
+        }
+    }
+    return out
+}
+
+// The names' tokens, each five numbers relative to the one before.
+func handle_semantic_tokens(id_val: json.Value, params: json.Value) -> none {
+    let uri = str_or_empty(params.get("textDocument").get("uri"))
+    let text = doc_text(uri)
+    mut data: [json.Value] = []
+    if len(text) > 0 {
+        mut starts = [0]
+        for i in 0..len(text) {
+            if text[i] == '\n' {
+                starts += [i + 1]
+            }
+        }
+        mut line = 0
+        mut last_line = 0
+        mut last_character = 0
+        for t in semantic_tokens(uri, :text) {
+            for line + 1 < len(starts) and starts[line + 1] <= t.start {
+                line += 1
+            }
+            let character = t.start - starts[line]
+            mut dc = character
+            if line == last_line {
+                dc = character - last_character
+            }
+            data += [json.int_value(line - last_line), json.int_value(dc), json.int_value(t.length), json.int_value(t.kind), json.int_value(t.modifiers)]
+            last_line = line
+            last_character = character
+        }
+    }
+    write_response(:id_val, result: json.Value.Object(keys: ["data"], values: [json.array_of(data)]))
 }

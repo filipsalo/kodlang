@@ -7,6 +7,9 @@ Zed extension for the Kod language:
 - Errors as you type, hover, go to definition, completion, signature help,
   inlay hints and formatting, from the language server `kod lsp`
   (`tools/lsp.kod`).
+- Semantic tokens: names colored by what they are, `mut` ones underlined
+  (`languages/kod/semantic_token_rules.json`). Zed asks for them only with
+  `"semantic_tokens": "combined"` in the language's settings.
 - A ▶ beside `func main` and each `test` block, which runs `kod run` or
   `kod test` on that test alone, or on the whole file
   (`languages/kod/runnables.scm` and `tasks.json`).
