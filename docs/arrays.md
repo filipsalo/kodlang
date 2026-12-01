@@ -471,6 +471,7 @@ assert len(seen) == 5 and seen.total() == 10
 | `c.count(x)` | `x`'s count, 0 for an item never added |
 | `c.most_common(n)` | the `n` items with the highest counts, highest first, as `[(T, int64)]`; items with equal counts in the order they were first added; all of them when `n` is `len(c)` or more |
 | `c.least_common(n)` | the `n` items with the lowest counts, lowest first, the same way |
+| `c.most_common_values(n)` | the items of `most_common(n)` without their counts, as `[T]` |
 | `c.items()` | every item and its count, in the order the items were first added |
 | `c.total()` | the sum of the counts |
 | `len(c)`, `c.is_empty()` | how many different items it has counted |
