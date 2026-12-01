@@ -605,6 +605,8 @@ type Parser = shared struct {
     claimed_starts: Map[int64, bool] = Map[int64, bool]()
     stmt_open: [int64] = []
     local_refs: Map[int64, int64] = Map[int64, int64]()
+    // And where the variant a `.V` or `E.V` pattern names starts.
+    pattern_variant_starts: Map[int64, int64] = Map[int64, int64]()
     // The guard the statement just parsed set up (see fold_guards): the match
     // arm the rest of its block goes in, that arm's pattern, and the name it narrows.
     guard_arm: int64 = -1
@@ -1281,7 +1283,7 @@ type Parser = shared struct {
             .StrLit(value) -> return self.alloc_pattern(ast.Pattern.StrPat(:value))
             .BoolLit(value) -> return self.alloc_pattern(ast.Pattern.BoolPat(:value))
             .NoneLit -> return self.alloc_pattern(ast.Pattern.NonePat)
-            .ImplicitVariant(name) -> return self.alloc_pattern(ast.Pattern.ImplicitEnumPat(variant_name: name, bindings: none_bindings))
+            .ImplicitVariant(name) -> return self.note_variant_start(self.alloc_pattern(ast.Pattern.ImplicitEnumPat(variant_name: name, bindings: none_bindings)), start: self.variant_name_start(expr_id))
             .Ident(name) -> return self.named_pattern(name, binding: "", span: self.expr_spans[expr_id])
             .Binary(lhs, op, rhs) -> {
                 // `-1` parsed as `0 - 1`; the `0` sits on the `-`, so a written `0 - 1` isn't one.
@@ -1289,7 +1291,7 @@ type Parser = shared struct {
                     let .IntLit(value) = self.exprs[rhs] else { return -1 }
                     return self.alloc_pattern(ast.Pattern.IntPat(value: 0 - value))
                 }
-                return self.note_qualified(self.variant_pattern(expr_id, bindings: none_bindings), callee: expr_id)
+                return self.note_variant_start(self.note_qualified(self.variant_pattern(expr_id, bindings: none_bindings), callee: expr_id), start: self.variant_name_start(expr_id))
             }
             .Call(callee, args) -> {
                 for arg in args {
@@ -1367,6 +1369,7 @@ type Parser = shared struct {
                     for i, slot in slots {
                         self.note_maybe_type(pat, :slot, type_id: slot_types[i])
                     }
+                    self.note_variant_start(pat, start: self.variant_name_start(callee))
                     if self.record_refs {
                         mut starts: [int64] = []
                         for arg in args {
@@ -1820,10 +1823,40 @@ type Parser = shared struct {
 
     // `Variant` or `Variant(bindings...)`, past the dot.
     func parse_implicit_variant(self) -> int64 {
+        let name_start = self.peek().start
         mut variant_name: str = self.expect_identifier()
         let items = self.parse_payload()
         let bindings = payload_bindings(items)
-        return self.with_all_subs(self.alloc_pattern(ast.Pattern.ImplicitEnumPat(:variant_name, :bindings)), :items)
+        return self.note_variant_start(self.with_all_subs(self.alloc_pattern(ast.Pattern.ImplicitEnumPat(:variant_name, :bindings)), :items), start: name_start)
+    }
+
+    // Notes where the variant the pattern `pat` names starts, for the LSP.
+    func note_variant_start(self, anon pat: int64, start: int64) -> int64 {
+        if self.record_refs and pat >= 0 and start >= 0 {
+            self.pattern_variant_starts[pat] = start
+        }
+        return pat
+    }
+
+    // Where the variant name of the expression `.V`, `E.V` or `m.E.V` starts,
+    // -1 for another expression.
+    func variant_name_start(self, anon expr_id: int64) -> int64 {
+        match self.exprs[expr_id] {
+            .ImplicitVariant(_name) -> {
+                let start = self.expr_spans[expr_id].start
+                if start < len(self.source) and self.source[start] == '.' {
+                    return start + 1
+                }
+                return start
+            }
+            .Binary(_lhs, op, rhs) -> {
+                if op is .Dot {
+                    return self.expr_spans[rhs].start
+                }
+            }
+            else none
+        }
+        return -1
     }
 
     func parse_pattern(self) -> int64 {
@@ -1927,9 +1960,11 @@ type Parser = shared struct {
         let second: str = self.expect_identifier()
         mut enum_name: str = first
         mut variant_name: str = second
+        mut variant_start = second_span.start
         mut qualified_type = true
         if self.try_consume(.Dot) {
             enum_name = f"{first}.{second}"
+            variant_start = self.peek().start
             variant_name = self.expect_identifier()
             qualified_type = false
         }
@@ -1944,7 +1979,7 @@ type Parser = shared struct {
         }
         let items = self.parse_payload()
         let bindings = payload_bindings(items)
-        let pat = self.with_all_subs(self.alloc_pattern(ast.Pattern.EnumPat(:enum_name, :variant_name, :bindings)), :items)
+        let pat = self.note_variant_start(self.with_all_subs(self.alloc_pattern(ast.Pattern.EnumPat(:enum_name, :variant_name, :bindings)), :items), start: variant_start)
         // `m.T(b)` reads as `Enum.Variant(b)` until codegen knows `m` is an import.
         if qualified_type and len(items) <= 1 {
             self.note_maybe_type(pat, slot: -1, type_id: self.alloc_type(ast.TypeExpr.Named(name: second), span: second_span, qual: first))

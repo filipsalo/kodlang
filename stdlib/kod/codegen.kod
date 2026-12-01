@@ -1623,6 +1623,14 @@ func inline_expr_size(anon p: parsing.Parser, anon id: int64) -> int64 {
     }
 }
 
+// An enum variant a `.V`, `E.V` or pattern names, for the LSP: the file
+// that declares the enum, where the enum's name starts there, and the variant.
+type VariantUse = struct {
+    enum_path: str
+    enum_start: int64
+    variant: str
+}
+
 // An arm a `match` lacks: where its subject starts, and the pattern of an
 // arm that would cover what isn't, such as `.Green` or `none`.
 type MissingArm = struct {
@@ -1647,6 +1655,9 @@ type Codegen = shared struct {
     recorded_bindings: Map[int64, TypeKind] = Map[int64, TypeKind]()
     // And the arms a `match` there lacks, for a quick fix that adds them.
     missing_arms: [MissingArm] = []
+    // And the variant each `.V`, `E.V` or pattern there names, by where the
+    // variant's name starts.
+    recorded_variants: Map[int64, VariantUse] = Map[int64, VariantUse]()
     // The inliner's probe of a callee's locals: collection types each `let`.
     inline_probe: bool = false
     // Frame slots that own a reference: released when the function exits.
@@ -4655,6 +4666,7 @@ type Codegen = shared struct {
         let raw_kind = self.infer_kind(subject_id)
         for pid in pattern_ids {
             self.check_pattern_names(pid, :subject_id)
+            self.record_pattern_variants(pid, kind: raw_kind)
             let pat = self.subject_pattern(self.p.patterns[pid], subject_kind: self.infer_kind(subject_id))
             match pat {
                 .NonePat -> needs_optional = true
@@ -13350,6 +13362,11 @@ type Codegen = shared struct {
                 }
                 return .VImm(value: 0)
             }
+            mut named = rhs
+            if self.p.exprs[rhs] is .Call(callee, _args) {
+                named = callee
+            }
+            self.note_variant(self.p.variant_name_start(named), kind: lhs_kind, variant: self.enums[enum_idx].variants[variant_idx].name)
             let ptr_v = self.compile_expr(lhs)
             mut reg = self.load(ptr_v)
             self.emit_load(reg, base: reg)
@@ -18361,6 +18378,7 @@ type Codegen = shared struct {
     func infer_kind(self, anon expr_id: int64) -> TypeKind {
         let kind = self.infer_kind_raw(expr_id)
         if len(self.record_path) > 0 {
+            self.record_variant_expr(expr_id, :kind)
             self.record_kind(expr_id, :kind)
         }
         if self.shadow_types {
@@ -18422,6 +18440,60 @@ type Codegen = shared struct {
             }
         }
         self.missing_arms += [MissingArm(subject_start: start, :pattern)]
+    }
+
+    // That the variant `variant` of the enum `kind` is named at byte `start`,
+    // for the LSP.
+    func note_variant(self, anon start: int64, kind: TypeKind, variant: str) -> none {
+        if start < 0 or not self.recording(kind) {
+            return
+        }
+        let .KEnum(idx) = kind else { return }
+        mut e = idx
+        if self.enums[e].template_idx >= 0 {
+            e = self.enums[e].template_idx
+        }
+        if self.enums[e].is_union or len(self.enums[e].def_path) == 0 {
+            return
+        }
+        self.recorded_variants[start] = VariantUse(enum_path: self.enums[e].def_path, enum_start: self.enums[e].def_span.start, :variant)
+    }
+
+    // A variant the expression `expr_id`, of type `kind`, names: `.V`, `.V(...)`,
+    // `E.V` or `E.V(...)`.
+    func record_variant_expr(self, anon expr_id: int64, kind: TypeKind) -> none {
+        mut named = expr_id
+        if self.p.exprs[expr_id] is .Call(callee, _args) {
+            named = callee
+        }
+        match self.p.exprs[named] {
+            .ImplicitVariant(name) -> self.note_variant(self.p.variant_name_start(named), :kind, variant: name)
+            .Binary(lhs, op, rhs) -> {
+                if op is .Dot and self.p.exprs[rhs] is .Ident(name) and (self.two_part_enum_kind(dot_lhs: lhs) is TypeKind(_k) or self.three_part_enum_kind(dot_lhs: lhs) is TypeKind(_t)) {
+                    self.note_variant(self.p.expr_spans[rhs].start, :kind, variant: name)
+                }
+            }
+            else none
+        }
+    }
+
+    // The variants the pattern `pattern_id`, on a value of `kind`, and the
+    // patterns inside it name.
+    func record_pattern_variants(self, anon pattern_id: int64, kind: TypeKind) -> none {
+        if len(self.record_path) == 0 or pattern_id < 0 {
+            return
+        }
+        let start = self.p.pattern_variant_starts.get(pattern_id)? or -1
+        match self.subject_pattern(self.p.patterns[pattern_id], subject_kind: kind) {
+            .ImplicitEnumPat(variant, _bindings) -> self.note_variant(start, :kind, :variant)
+            .EnumPat(_enum_name, variant, _bindings) -> self.note_variant(start, :kind, :variant)
+            else none
+        }
+        for sub in self.p.pattern_subs[pattern_id] {
+            if sub.pattern >= 0 {
+                self.record_pattern_variants(sub.pattern, kind: self.sub_pattern_kind(pattern_id, :sub, subject_kind: kind))
+            }
+        }
     }
 
     // The type the binding `name` just got from `value`, for the LSP.
@@ -19592,6 +19664,17 @@ type Codegen = shared struct {
     func check_value_as(self, anon value_id: int64, expected: TypeKind, slot: TypeKind) -> none {
         if self.report_attempts > self.stmt_error_mark {
             return
+        }
+        // For the LSP: the variant a `.V` the expected type resolves names.
+        if len(self.record_path) > 0 and self.is_implicit_variant_value(value_id) and not self.is_union_kind(expected) {
+            let enum_idx = self.expected_enum_idx(expected)
+            if enum_idx >= 0 {
+                mut named = value_id
+                if self.p.exprs[value_id] is .Call(callee, _args) {
+                    named = callee
+                }
+                self.note_variant(self.p.variant_name_start(named), kind: self.ctor_kind(enum_idx), variant: self.implicit_variant_name(value_id))
+            }
         }
         let tuple_idx = self.tuple_lit_for(value_id, kind: expected)
         if tuple_idx >= 0 {
@@ -24411,6 +24494,7 @@ type Codegen = shared struct {
             self.report_error("error: the else block of a let-else must leave the scope (return, throw, break, continue or panic)", span: self.p.expr_spans[value_id])
         }
         self.check_pattern_names(pattern_id, subject_id: value_id)
+        self.record_pattern_variants(pattern_id, kind: self.infer_kind(value_id))
         if self.infer_kind(value_id) is .KUnknown {
             self.compile_discard(value_id)
             self.report_cannot_infer(value_id, what: "this expression")
