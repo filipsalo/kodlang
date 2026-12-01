@@ -150,6 +150,12 @@ library from the checkout and the file's `import "./name"` modules from beside
 it. From that it gives:
 
 - **Errors** as you type, a quarter of a second after the last key.
+- **Warnings**, shown faded, for a `let`, `mut`, `for` variable or name a
+  pattern binds that is never used, and for an import (or a name it brings
+  in, `import "x" { name }`) that the file never uses. A name starting with
+  `_` is meant to be unused and gets none, and so does a parameter, which a
+  function may have to take. These aren't compile errors: `kod build`
+  doesn't report them.
 - **Hover**: the type of a name, a declaration with its doc comment, or a
   function's signature.
 - **Go to definition** of a function, method, type or field.

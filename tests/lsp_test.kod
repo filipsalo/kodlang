@@ -497,11 +497,18 @@ func hover_text(anon h: Hovered) -> str {
     return h.value? or ""
 }
 
+// Whether `diagnostics` has no errors; warnings (severity 2) don't count.
 func no_diagnostics(anon diagnostics: [json.Value]) -> bool {
-    if len(diagnostics) == 0 {
+    mut errors: [json.Value] = []
+    for d in diagnostics {
+        if not same(d.get("severity"), jint(2)) {
+            errors += [d]
+        }
+    }
+    if len(errors) == 0 {
         return true
     }
-    fail(f"unexpected diagnostics: {json.array_of(diagnostics).emit()}")
+    fail(f"unexpected diagnostics: {json.array_of(errors).emit()}")
     return false
 }
 
@@ -2121,4 +2128,79 @@ test "references and rename of declarations across the project" {
     let outside = in_project(dir, method: "textDocument/rename", line: 6, character: 6, extra: new_name("show"))
     assert len(outside) == 1 and outside[0].starts_with("error: `print` is declared outside the project")
     process.run(["rm", "-rf", dir])
+}
+
+// ── Warnings ──────────────────────────────────────────────────────────────────
+
+// The warnings published for `source`, as `line:character message`.
+func warnings(anon source: str) -> [str] {
+    mut out: [str] = []
+    for msg in open_alone("file:///tmp/warn.kod", :source) {
+        for d in items(msg.get("params").get("diagnostics")) {
+            if same(d.get("severity"), jint(2)) {
+                let at = d.get("range").get("start")
+                out += [f"{at.get("line").as_int()? or -1}:{at.get("character").as_int()? or -1} {text(d.get("message"))}"]
+                assert same(d.get("tags"), json.array_of([jint(1)]))
+            }
+        }
+    }
+    return out
+}
+
+test "unused locals and imports are warned about" {
+    let source = lines([
+        "import \"json\"",
+        "import \"io\"",
+        "import \"strbuilder\" { StrBuilder }",
+        "import \"tasks\"",
+        "func work(anon unused_param: int64) -> int64 {",
+        "    return 1",
+        "}",
+        "func main() -> int64 {",
+        "    let kept = io.is_file(\"x\")",
+        "    let dropped = 2",
+        "    let _ignored = 3",
+        "    for i in [1, 2] {",
+        "        print(f\"{kept}\")",
+        "    }",
+        "    let maybe: int64? = none",
+        "    if maybe is Some(v) {",
+        "        print(\"some\")",
+        "    }",
+        "    let t = spawn work(1)",
+        "    return t.wait()",
+        "}",
+    ])
+    let got = warnings(source)
+    let want = [
+        "0:8 `json` is imported but never used",
+        "2:22 `StrBuilder` is imported but never used",
+        "3:8 `tasks` is imported but never used",
+        "9:8 `dropped` is never used",
+        "11:8 `i` is never used",
+        "15:21 `v` is never used",
+    ]
+    if got != want {
+        fail(f"{got}")
+    }
+}
+
+test "a used import, item or local gets no warning" {
+    let source = lines([
+        "import \"strbuilder\" { StrBuilder }",
+        "import \"tasks\"",
+        "func fill(anon b: StrBuilder) -> none {",
+        "    b.append(\"x\")",
+        "}",
+        "func main() -> int64 {",
+        "    let ch = tasks.Channel[int64]()",
+        "    let n = 1",
+        "    let f = func() -> int64 { return n }",
+        "    return f() + ch.waiting()",
+        "}",
+    ])
+    let got = warnings(source)
+    if len(got) != 0 {
+        fail(f"{got}")
+    }
 }

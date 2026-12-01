@@ -21,7 +21,6 @@ import "kod/formatting"
 import "kod/lexing"
 import "kod/parsing"
 import "libc"
-import "posix"
 import "process"
 import "sort"
 import "unsafe"
@@ -42,6 +41,8 @@ mut cached_text: str = ""
 // The locals of that compile: for the start of each local's declaration or
 // use, the start of the declaration it refers to.
 mut cached_refs: Map[int64, int64] = Map[int64, int64]()
+// And its parser, for the warnings.
+mut cached_parser: parsing.Parser? = none
 
 // The text of the document at `uri`, "" when it isn't open.
 func doc_text(anon uri: str) -> str {
@@ -62,7 +63,7 @@ func main() -> int64 {
                     // compile_or_cached flushes the pending publish
                     // itself once it has a cg in hand, then clears the
                     // flag. The empty-doc branch still clears it.
-                    let cg: codegen.Codegen = compile_or_cached(uri: pending_uri)
+                    let _ = compile_or_cached(uri: pending_uri)
                 } else {
                     publish_pending = false
                 }
@@ -98,7 +99,7 @@ func main() -> int64 {
                     if publish_pending {
                         let pending_uri: str = active_uri
                         if len(pending_uri) > 0 and len(doc_text(pending_uri)) > 0 {
-                            let cg: codegen.Codegen = compile_or_cached(uri: pending_uri)
+                            let _ = compile_or_cached(uri: pending_uri)
                         } else {
                             publish_pending = false
                         }
@@ -211,6 +212,7 @@ func handle_did_close(params: json.Value) -> none {
 func compile_buffer(uri: str, text: str) -> codegen.Codegen {
     let compiled = compile_text(uri_to_path(uri), :text)
     cached_refs = compiled.locals
+    cached_parser = compiled.parser
     return compiled.cg
 }
 
@@ -219,6 +221,7 @@ func compile_buffer(uri: str, text: str) -> codegen.Codegen {
 type Compiled = struct {
     cg: codegen.Codegen
     locals: Map[int64, int64]
+    parser: parsing.Parser
 }
 
 func compile_text(anon entry_path: str, text: str) -> Compiled {
@@ -227,7 +230,7 @@ func compile_text(anon entry_path: str, text: str) -> Compiled {
     p.record_refs = true
     let module: ast.Module = p.parse_module()
     let cg = build.compile_program(entry_parser: p, entry_module: module, :entry_path, dry_run: true, record_kinds: true)
-    return Compiled(:cg, locals: p.local_refs)
+    return Compiled(:cg, locals: p.local_refs, parser: p)
 }
 
 // Publish only the errors that came from the buffer the user is
@@ -240,6 +243,9 @@ func publish_from_cg(uri: str, cg: codegen.Codegen) -> none {
         if e.path == entry_path {
             diags += [diagnostic_value(e)]
         }
+    }
+    if cached_parser is parsing.Parser(p) {
+        diags += unused_warnings(doc_text(uri), parser: p, locals: cached_refs)
     }
     publish_raw(:uri, diagnostics: diags)
 }
@@ -2366,4 +2372,128 @@ func write_error(id_val: json.Value, code: int64, message: str) -> none {
     let err = json.Value.Object(keys: ["code", "message"], values: [json.int_value(code), json.str_value(message)])
     let body = json.Value.Object(keys: ["jsonrpc", "id", "error"], values: [json.str_value("2.0"), id_val, err])
     jsonrpc.write_message(body.emit())
+}
+
+// ── Warnings ──────────────────────────────────────────────────────────────────
+
+// A warning shown faded (the tag Unnecessary) on `name` at byte `start`.
+func unused_warning(anon text: str, start: int64, name: str, message: str) -> json.Value {
+    let (line, character) = offset_position(text, offset: start)
+    let range = json.Value.Object(keys: ["start", "end"], values: [position_value(:line, :character), position_value(:line, character: character + len(name))])
+    return json.Value.Object(keys: ["range", "severity", "source", "message", "tags"], values: [range, json.int_value(2), json.str_value("kod"), json.str_value(message), json.array_of([json.int_value(1)])])
+}
+
+// Warnings for the locals `text` declares and never uses (but parameters and
+// names starting with `_`), and for its imports and imported names it never
+// uses.
+func unused_warnings(anon text: str, parser: parsing.Parser, locals: Map[int64, int64]) -> [json.Value] {
+    mut out: [json.Value] = []
+    mut params: [int64] = []
+    for fd in parser.func_decls {
+        for param in fd.params {
+            params += [param.name_start]
+        }
+    }
+    mut used: Map[int64, bool] = Map[int64, bool]()
+    for at, declaration in locals {
+        if at != declaration {
+            used[declaration] = true
+        }
+    }
+    mut declarations: [int64] = []
+    for at, declaration in locals {
+        if at == declaration and not used.contains(at) and not arrays.contains(params, at) {
+            declarations += [at]
+        }
+    }
+    out += unused_imports(text, :parser)
+    for at in sort.sorted(declarations) {
+        let name = word_at_offset(source: text, offset: at)
+        if len(name) > 0 and not name.starts_with("_") and name != "self" {
+            out += [unused_warning(text, start: at, :name, message: f"`{name}` is never used")]
+        }
+    }
+    return out
+}
+
+// What the parser saw used: the names read or called, the names of types,
+// and the qualifiers of types and patterns.
+func used_names(anon parser: parsing.Parser) -> Map[str, bool] {
+    mut names: Map[str, bool] = Map[str, bool]()
+    for e in parser.exprs {
+        if e is .Ident(name) {
+            names[name] = true
+        }
+    }
+    for t in parser.type_exprs {
+        if t is .Named(name) {
+            names[name] = true
+        } else if t is .Generic(name, _args) {
+            names[name] = true
+        }
+    }
+    for q in parser.type_quals {
+        if len(q) > 0 {
+            names[q] = true
+        }
+    }
+    for pat in parser.patterns {
+        if pat is .EnumPat(enum_name, _variant, _bindings) and enum_name.contains(".") {
+            names[enum_name.split(".")[0]] = true
+        }
+    }
+    return names
+}
+
+// Warnings for the imports `text` makes whose name, or name it brings in, the
+// parser never saw used. The imports are found in the tokens, in the order
+// of the module's import declarations; none when the two don't agree.
+func unused_imports(anon text: str, parser: parsing.Parser) -> [json.Value] {
+    mut out: [json.Value] = []
+    let tokens = lexing.Lexer(source: text, pos: 0, start: 0).lex()
+    // Per `import` in the text: its alias's start (the string's), and each
+    // item's name and start.
+    mut alias_starts: [int64] = []
+    mut aliases: [str] = []
+    mut item_names: [[str]] = []
+    mut item_starts: [[int64]] = []
+    for i, t in tokens {
+        if t.kind is .KwImport and i + 1 < len(tokens) and tokens[i + 1].kind is .StringLit {
+            let path = parsing.parse_string_value(tokens[i + 1].value)
+            let parts = path.split("/")
+            aliases += [parts[len(parts) - 1]]
+            alias_starts += [tokens[i + 1].start]
+            mut names: [str] = []
+            mut starts: [int64] = []
+            if i + 2 < len(tokens) and tokens[i + 2].kind is .OpenCurly {
+                mut j = i + 3
+                for j < len(tokens) and not (tokens[j].kind is .CloseCurly) {
+                    if tokens[j].kind is .Identifier {
+                        names += [tokens[j].value]
+                        starts += [tokens[j].start]
+                    }
+                    j += 1
+                }
+            }
+            item_names += [names]
+            item_starts += [starts]
+        }
+    }
+    let used = used_names(parser)
+    for k, alias in aliases {
+        let items = item_names[k]
+        if len(items) == 0 {
+            if not used.contains(alias) {
+                // On the path, without its quotes.
+                out += [unused_warning(text, start: alias_starts[k] + 1, name: alias, message: f"`{alias}` is imported but never used")]
+            }
+            continue
+        }
+        for n, item in items {
+            if not used.contains(item) {
+                out += [unused_warning(text, start: item_starts[k][n], name: item, message: f"`{item}` is imported but never used")]
+            }
+        }
+    }
+    return out
 }
