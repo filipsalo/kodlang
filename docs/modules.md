@@ -186,6 +186,8 @@ func main() -> int64 {
 
 The same error is reported for `lib._LIMIT`, `lib._Slot(...)`, `lib._Slot` in a type, and `_clamp` in an import list (`import "./lib" { _clamp }`). Did-you-mean hints never suggest another module's private names.
 
+One module sees another's private names: a test file `x_test.kod` sees those of `x.kod` in the same directory, so its tests can reach `x`'s helpers without making them public (see [Testing](testing.md#test-helpers)).
+
 A private name keeps a helper out of the module's interface, so the module can change or remove it without breaking its importers. A public function may still take or return a private type: callers can use such a value, its fields and its methods, but can't write the type's name. Fields and methods whose names start with `_` are private to their struct; see [Structs](structs.md#private-fields).
 
 A module's top level holds declarations (`func`, `type`, `interface`, `import`, `extern` and `test`) constants (`let NAME: T = value`, see [Module-level constants](types.md#module-level-constants)) and variables (`mut NAME: T = value`, see [Module-level variables](types.md#module-level-variables)). Any statement there is an error. Constants and variables are visible to importing modules like functions, and only the declaring module assigns a variable.

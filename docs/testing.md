@@ -184,6 +184,41 @@ stdlib/
 
 The naming convention `*_test.kod` makes them auto-discoverable by `kod test <dir>` without showing up as importable modules.
 
+## Test helpers
+
+A test file is a module of its own that only tests use, so its top-level functions, constants and types are private to it in practice: declare setup data and helpers there, next to the tests.
+
+A test file `x_test.kod` also sees the [private names](modules.md#visibility) of `x.kod` in the same directory, as if it were part of it:
+
+<!-- no-check -->
+```kod
+// shapes.kod
+let _UNIT: int64 = 10
+
+func _scale(anon n: int64) -> int64 {
+    return n * _UNIT
+}
+
+func area(w: int64, h: int64) -> int64 {
+    return _scale(w) * _scale(h)
+}
+
+// shapes_test.kod
+import "./shapes"
+
+test "scale" {
+    assert shapes._scale(2) == 2 * shapes._UNIT
+}
+```
+
+Only that pairing sees them: `y_test.kod` importing `x.kod`, or `x_test.kod` importing an `x.kod` in another directory, gets the usual `` `_scale` is private to module `shapes` ``. Fields and methods whose names start with `_` stay private to their struct.
+
+Setup shared by several test files goes in a module whose name ends in `_test.kod` too, with no `test` blocks of its own, say `testkit_test.kod`. Test files import it like any module. Only test files may: a module whose name does not end in `_test.kod` that imports one is an error, so test code never ends up in a program:
+
+```
+main.kod:1:8: error: `testkit_test` is test code; only a `*_test.kod` file can import it
+```
+
 ## How it works (briefly)
 
 - The parser turns `test "..." { ... }` into a `Decl.Test` carrying a synthesized `FuncDecl`.
