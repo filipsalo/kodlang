@@ -306,56 +306,61 @@ only when `cap` runs out. `+` goes through `_kod_arr_concat_new`, which
 allocates a fresh header and buffer, and `*` through `_kod_arr_repeat`. Each
 takes the element width from the compiler, which knows the type.
 
-## Helpers
+## Methods
 
-The `arrays` module has what's the same for an array of any type:
+Arrays have methods, as `str` does, with no import:
 
 ```kod
-import "arrays"
-
-arrays.contains(["a", "b"], "b")     // true
-arrays.equal([1, 2], [1, 2])         // true
+["a", "b"].contains("b")       // true
+[3, 1, 2].max()                // 3, an int64?
+[2, 3, 7].product()            // 42
 ```
 
-Elements compare with `==`, so `str`s by content, and a type that `==` doesn't
-take is an error (see [Generic functions](functions.md#checking)).
+Elements compare with `==`, so `str`s by content, and order with `<`; a type
+that doesn't take the one a method uses is an error (see
+[Generic functions](functions.md#checking)). `==` itself compares two arrays
+(see [Comparing](#comparing)).
 
-| Function | Gives |
-|----------|-------|
-| `sum(xs)`, `sum_floats(xs)` | what `int64`s, or `float64`s, come to; 0 for none |
-| `product(xs)`, `product_floats(xs)` | the `int64`s, or `float64`s, multiplied; 1 for none (an `int64` product that overflows panics, as `*` does) |
-| `reduce(xs, start: a, with: f)` | `f(...f(f(a, xs[0]), xs[1])..., xs[n-1])`: `start`, then each element folded in, left to right; `start` for none |
-| `min(xs)`, `max(xs)` | the first of the smallest, or largest, elements by `<`; a `T?`, `none` when there are none |
-| `any(xs)`, `all(xs)` | whether one of some `bool`s, or all of them, are true |
-| `index_of(xs, x)` | where the first element `==` to `x` is; a `T?`, `none` when none is |
-| `reversed(xs)` | the elements, last first, in a new array |
-| `pop(mut xs)` | the last element, taken off `xs`; a `T?`, `none` when there are none |
+| Method | Gives |
+|--------|-------|
+| `xs.contains(x)` | whether an element is `==` to `x` |
+| `xs.index_of(x)` | where the first element `==` to `x` is; an `int64?`, `none` when none is |
+| `xs.min()`, `xs.max()` | the first of the smallest, or largest, elements by `<`; a `T?`, `none` when there are none |
+| `xs.reversed()` | the elements, last first, in a new array |
+| `xs.reduce(start: a, with: f)` | `f(...f(f(a, xs[0]), xs[1])..., xs[n-1])`: `start`, then each element folded in, left to right; `start` for none |
+| `xs.pop()` | the last element, taken off `xs`, which must be a `mut` place; a `T?`, `none` when there are none |
+| `xs.sum()`, `xs.product()` | of `[int64]` or `[float64]`: what the numbers come to, 0 for none, or multiplied, 1 for none (an `int64` product that overflows panics, as `*` does) |
+| `xs.any()`, `xs.all()` | of `[bool]`: whether one of them, or all of them, are true |
+
+`sum`, `product`, `any` and `all` are methods of arrays of those types only:
+`[1, 2].any()` is an unknown method. An untyped `[]` has no element type to
+choose by, so `[].sum()` is the `int64` one.
 
 With a comprehension, these are over anything:
 
-<!-- kod:
-import "arrays"
-let words = ["pear", "fig"]
--->
+<!-- kod: let words = ["pear", "fig"] -->
 ```kod
-let total = arrays.sum([len(w) for w in words])
-let longest = arrays.max([len(w) for w in words])? or 0
-assert arrays.all([w != "" for w in words])
+let total = [len(w) for w in words].sum()
+let longest = [len(w) for w in words].max()? or 0
+assert [w != "" for w in words].all()
 ```
 
 `reduce` folds anything the others don't; the function takes what has been
-gathered so far and the next element, and gives the new value:
+gathered so far and the next element, and gives the new value, and an
+[operator in parentheses](functions.md#operators-as-functions) is one:
 
-<!-- kod:
-import "arrays"
-let words = ["pear", "fig"]
--->
+<!-- kod: let words = ["pear", "fig"] -->
 ```kod
-let initials = arrays.reduce(words, start: "", with: func(acc: str, w: str) -> str {
+let initials = words.reduce(start: "", with: func(acc: str, w: str) -> str {
     return acc + w[0..1]
 })
 assert initials == "pf"
+assert [2, 3].reduce(start: 1, with: (*)) == 6
 ```
+
+The methods are the functions of `stdlib/primitives/array.kod` (and
+`array_float.kod` for `[float64]`) whose first parameter is `self`: `self: [T]`
+for every array, `self: [int64]` for that type's only.
 
 ## Sorting
 

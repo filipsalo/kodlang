@@ -465,6 +465,15 @@ type PrimMethodInfo = shared struct {
     sig: SigInfo
 }
 
+// A method of arrays, from stdlib/primitives/array.kod or array_float.kod:
+// the element type a receiver must have (unknown for any, `self: [T]`) and
+// the function, whose first parameter is `self`.
+type ArrayMethod = struct {
+    name: str
+    elem: TypeKind
+    fn_ref: FnRef
+}
+
 // One function exported by an imported module. `module` is the local
 // alias the call site uses (`json` in `json.parse(...)`). `label` is the
 // mangled symbol the call lowers to. `def_path`/`def_span` point at the
@@ -1906,6 +1915,7 @@ type Codegen = shared struct {
     // Methods on primitive types, one entry per (kind, name). See
     // PrimMethodInfo. Was four parallel arrays.
     prim_methods: [PrimMethodInfo] = []
+    array_methods: [ArrayMethod] = []
 
     // Active type-parameter substitution. While compiling a specialised
     // method (e.g. Map[str, str].get) `subst_names` holds the template's
@@ -17152,6 +17162,9 @@ type Codegen = shared struct {
         if recv_kind is .KInterface(iface_idx) {
             return self.compile_iface_method_call(args, :receiver_id, :iface_idx, :method_name, :span)
         }
+        if self.array_method(recv_kind, name: method_name) is ArrayMethod(array_m) {
+            return self.compile_array_method_call(array_m, receiver: receiver_id, :args, :span)
+        }
 
         mut method_lbl = ""
         mut sig_params: [TypeKind] = []
@@ -18413,6 +18426,12 @@ type Codegen = shared struct {
                 return self.enums[eidx].methods[mi].sig.return_kind
             }
             return self.provided_return_kind(obj_kind, name: method_name)
+        }
+        if self.array_method(obj_kind, name: method_name) is ArrayMethod(array_m) {
+            if self.is_generic_sig(array_m.fn_ref.sig) {
+                return self.generic_call_kind(array_m.fn_ref, args: self.array_method_args(array_m, receiver: callee_lhs, :args), chain: 0)
+            }
+            return array_m.fn_ref.sig.return_kind
         }
         // Primitive receivers (int64.to_str, str.hash, etc.) go through
         // the primitive method table.
@@ -25434,7 +25453,7 @@ type Codegen = shared struct {
             if param.mutable and param.name == "self" {
                 if owner >= 0 and self.structs[owner].shared {
                     self.report_error("error: a shared struct's methods change it through any `self`; remove the `mut`", span: func_decl.name_span)
-                } else if owner < 0 {
+                } else if owner < 0 and not self.in_array_methods() {
                     self.report_error("error: only a struct's method can take `mut self`", span: func_decl.name_span)
                 }
             }
@@ -25445,7 +25464,7 @@ type Codegen = shared struct {
         mut by_ref_params: [str] = []
         mut by_ref_offs: [int64] = []
         for param in func_decl.params {
-            if param.mutable and (param.name != "self" or (owner >= 0 and not self.structs[owner].shared)) {
+            if param.mutable and (param.name != "self" or (owner >= 0 and not self.structs[owner].shared) or self.in_array_methods()) {
                 by_ref_params += [param.name]
                 by_ref_offs += [self.alloc_var(name: f"__ref_{param.name}", kind: .KInt64)]
                 self.vars[-1].bound = true
@@ -26477,6 +26496,82 @@ type Codegen = shared struct {
                 else none
             }
         }
+    }
+
+    // Register the functions of an array method module whose first parameter
+    // is `self: [T]` (any array) or `self: [E]` (arrays of `E`) as methods.
+    func register_array_methods(self, anon module: ast.Module, prefix: str, p: parsing.Parser) -> none {
+        for decl in module.decls {
+            if decl is .Func(decl_id) {
+                let fd = p.func_decls[decl_id]
+                if len(fd.params) == 0 or fd.params[0].name != "self" {
+                    continue
+                }
+                let .Array(inner) = p.type_exprs[fd.params[0].typ] else { continue }
+                mut elem: TypeKind = .KUnknown
+                if p.type_exprs[inner] is .Named(elem_name) and not arrays.contains(fd.type_params, elem_name) {
+                    match elem_name {
+                        "int64" -> elem = .KInt64
+                        "float64" -> elem = .KFloat64
+                        "bool" -> elem = .KBool
+                        "str" -> elem = .KStr
+                        else continue
+                    }
+                }
+                let sig = self.resolve_sig(decl_id, :p)
+                self.array_methods += [ArrayMethod(name: fd.name, :elem, fn_ref: FnRef(:sig, label: f"${prefix}${fd.name}", name: fd.name))]
+            }
+        }
+    }
+
+    // The method `name` of an array of `kind`: one for its element type if
+    // there is, else one for any array; none for another kind.
+    func array_method(self, anon kind: TypeKind, name: str) -> ArrayMethod? {
+        if not kind.is_array() {
+            return none
+        }
+        let elem = kind.array_elem()
+        mut any_array: ArrayMethod? = none
+        for m in self.array_methods {
+            if m.name == name {
+                if m.elem is .KUnknown {
+                    any_array = m
+                } else if self.same_kind(m.elem, elem) {
+                    return m
+                }
+            }
+        }
+        return any_array
+    }
+
+    // Whether the module being compiled is stdlib/primitives/array.kod, whose
+    // functions are methods of arrays and may take `mut self`.
+    func in_array_methods(self) -> bool {
+        return self.p.path.ends_with("stdlib/primitives/array.kod")
+    }
+
+    // A method call's arguments with the receiver first, as its `self`.
+    func array_method_args(self, anon m: ArrayMethod, receiver: int64, args: [ast.CallArg]) -> [ast.CallArg] {
+        mut by_ref = false
+        if len(m.fn_ref.sig.param_mut) > 0 {
+            by_ref = m.fn_ref.sig.param_mut[0]
+        }
+        return [ast.CallArg(label: "self", label_span: self.p.expr_spans[receiver], value: receiver, :by_ref)] + args
+    }
+
+    // `xs.m(args)` for an array method `m`: a call of it with `xs` as `self`.
+    func compile_array_method_call(self, anon m: ArrayMethod, receiver: int64, args: [ast.CallArg], span: ast.Span) -> Val {
+        let all = self.array_method_args(m, :receiver, :args)
+        let sig = m.fn_ref.sig
+        if self.is_generic_sig(sig) {
+            return self.compile_generic_call(m.fn_ref, args: all, chain: 0, :span)
+        }
+        self.check_call_args(all, param_labels: sig.param_labels, param_defaults: sig.param_default_exprs, skip: 0, call_name: m.name, call_span: span)
+        let slots = self.plan_call(all, param_labels: sig.param_labels, param_defaults: sig.param_default_exprs, skip: 0, call_name: m.name).slots
+        self.check_mut_args(all, :slots, param_mut: sig.param_mut, param_names: sig.param_names, param_kinds: sig.param_kinds, skip: 0, call_name: m.name)
+        self.prepare_args_with_kinds(all, expected_kinds: sig.param_kinds, default_exprs: sig.param_default_exprs, src_p: sig.src_p, :slots)
+        self.emit_call(m.fn_ref.label)
+        return .VReg(name: "x0")
     }
 
     // Register every function in a primitive's module (e.g. stdlib/primitives/int64.kod)
