@@ -436,10 +436,9 @@ An operator in parentheses is a function of its two operands: `(+)`, `(-)`,
 `(<)`, `(<=)`, `(>)` and `(>=)`. It goes where a function type says what its
 operands are, such as a parameter's:
 
-<!-- kod: import "arrays" -->
 ```kod
-let product = arrays.reduce([2, 3, 7], start: 1, with: (*))      // 42
-let joined = arrays.reduce(["a", "b"], start: "", with: (+))     // "ab"
+let product = [2, 3, 7].reduce(start: 1, with: (*))      // 42
+let joined = ["a", "b"].reduce(start: "", with: (+))     // "ab"
 let below: func(int64, int64) -> bool = (<)
 ```
 

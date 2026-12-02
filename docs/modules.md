@@ -130,7 +130,6 @@ The stdlib lives under `stdlib/` in the repository.
 | `time` | `monotonic_ns()`, `unix_ns()`, `Duration`, `sleep(d)`, and `Time` with `now()`, `parse(s)` and `parse_date(s)`. See [Time](time.md). |
 | `sets` | `Set[T]`, a hash set built on `Map`: `Set[str]()`, with `add`, `contains`, `remove(x) -> bool`, `values()` and `len`; `for x in s` goes over the elements in the order they were first added. |
 | `sort` | `sorted(xs)` and `sorted_by(xs, less:)`, stable, returning a new array. See [Arrays](arrays.md#sorting). |
-| `arrays` | `contains(xs, x)` and `equal(a, b)`. See [Arrays](arrays.md#helpers). |
 | `json` | Strict JSON parse/emit, with builders. See [JSON](json.md). |
 | `strbuilder`, `bytebuffer`, `stream`, `posix` | `StrBuilder`; `ByteBuffer`; `Reader` / `Writer` and `IoError`; file descriptors. See [Strings](strings.md) and [Streams](io.md). |
 | `net/tcp`, `net/tls`, `net/http` | TCP, TLS, and HTTP/1.1 messages with a client and a server. See [Streams](io.md) and [HTTP](http.md). |

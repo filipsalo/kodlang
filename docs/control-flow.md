@@ -152,7 +152,7 @@ The step is evaluated once too, and must be an `int64`. A step of 0 is an error
 when it is a literal and a panic (`a range's step is 0`) when it isn't. A range
 may end at the largest or smallest `int64`: the loop stops there instead of
 stepping past it. These
-forms work in a comprehension's `for` as well. `arrays.reversed(xs)` gives an
+forms work in a comprehension's `for` as well. `xs.reversed()` gives an
 array's elements last first.
 
 Either form can take `_` for a name it doesn't use.

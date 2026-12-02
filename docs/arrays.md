@@ -298,7 +298,7 @@ elements, stores the copy where the array was, and lets go of the original.
 `xs = xs[..n]`, which keeps the first elements of the array in `xs`, drops
 the rest where the array is (a field written the same on both sides, as in
 `s.items = s.items[..n]`, too), through `_kod_arr_truncate_at`, rather than making
-a copy; `arrays.pop` uses it.
+a copy; `pop` uses it.
 
 Appending (`+=`) goes through `_kod_arr_concat` in the runtime, which
 writes into the existing buffer and reallocates it with doubled capacity
@@ -334,7 +334,8 @@ that doesn't take the one a method uses is an error (see
 
 `sum`, `product`, `any` and `all` are methods of arrays of those types only:
 `[1, 2].any()` is an unknown method. An untyped `[]` has no element type to
-choose by, so `[].sum()` is the `int64` one.
+choose by and takes the first of the name: `[].any()` is `[bool]`'s and
+`[].sum()` `[int64]`'s.
 
 With a comprehension, these are over anything:
 
