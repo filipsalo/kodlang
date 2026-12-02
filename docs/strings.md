@@ -239,8 +239,20 @@ let last: int64 = s[-1]
 The index must be an `int64`, so `s["a"]` is an error.
 
 Strings are immutable, so assigning to an element (`s[0] = 'H'`) is an
-error. `for … in` over a `str` gives its bytes, as `s[i]` does; for text,
-iterate over `s.code_points()` instead.
+error. `for … in` over a `str` gives its bytes, as `s[i]` does. For text, use
+`s.chars()`, which splits the string at code points, each one a `str`, or
+`s.code_points()`, which gives their values as `int64`:
+
+```kod
+for c in "a中🌍".chars() {
+    print(c)                 // a, then 中, then 🌍
+}
+"héllo".chars()              // ["h", "é", "l", "l", "o"]
+"中".code_points()           // [20013]
+```
+
+Bytes that aren't valid UTF-8 come out one per element, as `code_points()`
+decodes them.
 
 ## Slicing
 
@@ -275,7 +287,7 @@ order two strings byte by byte, a prefix before the longer string:
 ## Searching and comparing
 
 All of these work on bytes. For text that must be split at code points, use
-`code_points()` or `char_slice`.
+`chars()`, `code_points()` or `char_slice`.
 
 ```kod
 "GET /index".starts_with("GET")        // true
