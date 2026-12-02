@@ -1,21 +1,7 @@
 ; Lines inside `{ ... }`, `[ ... ]`, `( ... )` indent one level.
-; Zed inserts the indent automatically when Enter lands on a line
-; whose start byte is captured @indent (open bracket) and whose end
-; matches an @end (close).
+; The closing bracket must be captured @end in the same pattern as
+; the @indent node, or Zed leaves it indented with the body.
 
-[
-  (block)
-  (struct_body)
-  (enum_body)
-  (interface_declaration)
-  (match_expression)
-  (select_statement)
-  (parameter_list)
-  (arguments)
-  (array_literal)
-  (tuple_expression)
-  (parenthesized_expression)
-] @indent
-
-["{" "[" "("] @start
-["}" "]" ")"] @end
+(_ "{" "}" @end) @indent
+(_ "[" "]" @end) @indent
+(_ "(" ")" @end) @indent
