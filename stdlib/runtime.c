@@ -791,6 +791,12 @@ void kod_eprint(KodStr *msg) {
     kod_err_write("\n", 1);
 }
 
+// What `print` has buffered for stdout goes out: before `print(x, to: w)`
+// writes to a Writer, which may be stdout's descriptor.
+void kod_flush_stdout(void) {
+    fflush(stdout);
+}
+
 // Kod-side `puts` extern — len-aware, won't fool itself on embedded
 // NULs. Trailing newline matches libc puts.
 int64_t kod_puts(KodStr *s) {

@@ -41,10 +41,31 @@ else doesn't hide the builtin, so `panic(msg)` after
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `print` | `(x) -> none` | Print `x`, followed by a newline. Takes whatever `f"{x}"` does (see [Strings](strings.md)). |
+| `print` | `(x, to = .Stdout) -> none` | Print `x`, followed by a newline. Takes whatever `f"{x}"` does (see [Strings](strings.md)). `to: .Stderr` prints to standard error; `to:` a [`Writer`](io.md#reader-and-writer), such as a file, writes there and gives `none or Error` (see below). |
 | `print_int` | `(int64) -> none` | Print an integer followed by a newline. Equivalent to `print(n.to_str())`. |
 | `kod_puts` | `(str) -> int64` | Write a string and a newline to stdout. What `print` calls; embedded NULs are written as-is. |
 | `putchar` | `(int64) -> int64` | C `putchar`: write a single byte to stdout. Shares libc's stdout buffer with `print`. |
+
+`print`'s `to:` is a `StdStream`, `.Stdout` (the default) or `.Stderr`, or any
+`Writer`:
+
+```kod
+import "posix"
+
+func report(anon count: int64) -> none or Error {
+    print("done")                                // standard output
+    print(f"{count} left", to: .Stderr)          // standard error
+    let log = try posix.append("run.log")
+    try print("started", to: log)                // a file: the write can fail
+    try log.close()
+}
+```
+
+To standard output or standard error `print` doesn't fail: like C's `puts`,
+it leaves a write error unsaid. To a `Writer` it is `try w.write_str(...)`
+with the newline, so it gives `none or Error` and has to be handled. Before
+it writes there it flushes what `print` has buffered for standard output, so
+`print(x)` then `print(y, to: io.stdout())` come out in that order.
 
 ## Length
 

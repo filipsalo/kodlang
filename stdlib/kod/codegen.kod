@@ -1669,6 +1669,9 @@ type Codegen = shared struct {
     // For each iterator loop, by the expression giving its iterator: the
     // `.next()` call made to learn what a step gives.
     next_calls: Map[int64, int64] = Map[int64, int64]()
+    // For each `print(x, to: w)` to a Writer, by `w`'s expression: the
+    // `_print_to` call it is.
+    print_calls: Map[int64, int64] = Map[int64, int64]()
     // The inliner's probe of a callee's locals: collection types each `let`.
     inline_probe: bool = false
     // Frame slots that own a reference: released when the function exits.
@@ -16678,13 +16681,20 @@ type Codegen = shared struct {
                     self.share_end(share)
                     return val
                 }
+                // `print(x, to: w)` for a Writer `w`: `_print_to(w, str(x))`.
+                if name == "print" and builtin {
+                    let to_writer = self.print_writer_call(args)
+                    if to_writer >= 0 {
+                        return self.compile_expr(to_writer)
+                    }
+                }
                 // `print(x)` takes what `{x}` does.
-                if name == "print" and len(args) == 1 and builtin and len(args[0].label) == 0 and not (self.infer_kind(args[0].value) is .KStr) {
+                if name == "print" and len(args) >= 1 and builtin and len(args[0].label) == 0 and not (self.infer_kind(args[0].value) is .KStr) {
                     let arg = args[0]
                     let span = self.p.expr_spans[arg.value]
                     let str_callee = self.p.alloc_expr(ast.Expr.Ident(name: "$str"), :span)
                     let wrapped = self.p.alloc_expr(ast.Expr.Call(callee: str_callee, args: [arg]), :span)
-                    return self.compile_call([ast.CallArg(label: "", label_span: arg.label_span, value: wrapped)], :callee_id)
+                    return self.compile_call([ast.CallArg(label: "", label_span: arg.label_span, value: wrapped)] + args[1..], :callee_id)
                 }
                 // `str(x)` — explicit conversion intrinsic. Dispatches by
                 // kind to the appropriate to_str (int_to_str, bool_to_str,
@@ -18718,6 +18728,13 @@ type Codegen = shared struct {
                         if name == "_take_at" and len(args) == 2 and self.p.path.ends_with("stdlib/builtins.kod") {
                             return self.infer_kind(args[0].value).array_elem()
                         }
+                        // `print(x, to: w)` for a Writer: what `_print_to` gives.
+                        if name == "print" and self.is_builtin_call(key) {
+                            let to_writer = self.print_writer_call(args)
+                            if to_writer >= 0 {
+                                return self.infer_kind(to_writer)
+                            }
+                        }
                         // Struct or enum constructor: TypeName(...)
                         let named_struct = self.find_struct_idx(name)
                         if named_struct >= 0 {
@@ -20596,6 +20613,32 @@ type Codegen = shared struct {
             let own = f"{struct_name}[{spelled}]"
             self.report_error(f"error: `{struct_name}.init` must return `{own}` or `{own} or Error`", span: fd.name_span)
         }
+    }
+
+    // For `print(x, to: w)` where `w` is a Writer rather than a `StdStream`:
+    // the call `_print_to(w, str(x))` it is, made once per `print`; -1 for
+    // any other `print`.
+    func print_writer_call(self, anon args: [ast.CallArg]) -> int64 {
+        if len(args) != 2 or len(args[0].label) > 0 or args[1].label != "to" {
+            return -1
+        }
+        let target = args[1].value
+        if self.print_calls.get(target) is int64(made) {
+            return made
+        }
+        let kind = self.infer_kind(target)
+        mut writer = false
+        if kind is .KStruct(_idx, _args) or kind is .KInterface(_iface) {
+            writer = true
+        }
+        if not writer {
+            return -1
+        }
+        let span = self.p.expr_spans[args[0].value]
+        let text = self.p.alloc_expr(.Call(callee: self.p.alloc_expr(.Ident(name: "$str"), :span), args: [args[0]]), :span)
+        let call = self.array_helper_call("_print_to", args: [target, text], :span)
+        self.print_calls[target] = call
+        return call
     }
 
     // The struct `Name(args)` builds: `struct_idx` itself, or for a generic
