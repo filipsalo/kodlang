@@ -1,8 +1,9 @@
 // The test runner. `kod test` links this module into the test program: each
 // module's `__run_tests` dispatcher (emitted by codegen) calls `module_begin`
 // once, then `begin_case` and `report` around every test; `assert` inside a test and
-// the builtin `fail` call `fail`; the program's `_main` calls `summary` last
-// and exits with what it returns. See docs/testing.md.
+// the builtin `fail` call `fail`; a subtest is `if begin_sub(name) { ...;
+// end_sub() }`; the program's `_main` calls `summary` last and exits with what
+// it returns. See docs/testing.md.
 //
 // The result lines go to stdout and the failure detail to stderr. Stdout is
 // block-buffered when it is a pipe or a log and stderr is not, so stdout is
@@ -18,10 +19,18 @@ import "time"
 import "unsafe"
 
 mut _failed: bool = false
-// Whether this process is a test's child (begin_case).
+// Whether this process is a test's child (begin_case, begin_sub).
 mut _in_child: bool = false
-mut _total: int64 = 0
-mut _failures: int64 = 0
+// The name of the test running in this process, its parents' before a `/`.
+mut _path: str = ""
+// Where the counts are that every process of the run adds to, 0 before the
+// first test: a subtest is reported by its parent's process, a test's child.
+// Processes take turns (each waits for its child), so a plain add is enough.
+mut _counts: int64 = 0
+let _TOTAL: int64 = 0
+let _FAILURES: int64 = 1
+// 1 once a test has the name asked for, or is under it.
+let _MATCHED: int64 = 2
 // When the first test started (for the summary) and when this one did; -1
 // before the first.
 mut _start_ns: int64 = -1
@@ -70,16 +79,43 @@ func _print_module() -> none {
     _pending_module = ""
 }
 
-// Whether the test named `name` runs: all do, unless a name was asked for.
+// Whether the test named `name` (`parent/sub` for a subtest) runs: all do,
+// unless a name was asked for; then that test, the tests under it, and its
+// parents, which it runs in.
 func _selected(anon name: str) -> bool {
     if not _only_read {
         _only_read = true
         _only = env_text("KOD_TEST_NAME")
     }
     if _only is str(want) {
-        return want == name
+        if want == name or name.starts_with(want + "/") {
+            _set_count(_MATCHED, 1)
+            return true
+        }
+        return want.starts_with(name + "/")
     }
     return true
+}
+
+// The counts' memory, shared with the processes forked after this.
+func _counts_at() -> int64 {
+    if _counts == 0 {
+        // PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON.
+        let at = libc.mmap(0, 4096, 3, 4097, -1, 0)
+        if at == -1 {
+            panic("testing: cannot map memory for the counts")
+        }
+        _counts = at
+    }
+    return _counts
+}
+
+func _count(anon slot: int64) -> int64 {
+    return unsafe.load64(_counts_at() + slot * 8)
+}
+
+func _set_count(anon slot: int64, anon value: int64) -> none {
+    unsafe.store64(_counts_at() + slot * 8, value)
 }
 
 // Starts a test's clock and its result.
@@ -97,10 +133,12 @@ func reset() -> none {
 // `end_case`; false here, once the child has ended and its result is noted.
 // Without a child (fork failed), true, and the test runs here.
 func begin_case(anon name: str) -> bool {
+    let _ = _counts_at()
     _skipped = not _selected(name)
     if _skipped {
         return false
     }
+    _path = name
     _print_module()
     reset()
     io.flush_stdout()
@@ -109,22 +147,66 @@ func begin_case(anon name: str) -> bool {
         _in_child = pid == 0
         return true
     }
+    if _child_failed(pid) {
+        _failed = true
+    }
+    return false
+}
+
+// Waits for a test's child, and says whether the test failed; why, unless the
+// child said so itself.
+func _child_failed(anon pid: int64) -> bool {
     mut status = -1
     if process.wait_status(pid, name: "test", hang: true) is int64(got) {
         status = got
     }
     let sig = status & 127
     if status < 0 {
-        _failed = true
         fail("the test's process could not be waited for")
-    } else if sig != 0 {
-        _failed = true
-        fail(f"killed by {process.signal_name(sig)}")
-    } else if ((status >> 8) & 255) != 0 {
-        // 2 from end_case: its failures are printed; else it panicked, and said so.
-        _failed = true
+        return true
     }
+    if sig != 0 {
+        fail(f"killed by {process.signal_name(sig)}")
+        return true
+    }
+    // 2 from end_case: its failures are printed; else it panicked, and said so.
+    return ((status >> 8) & 255) != 0
+}
+
+// Where a subtest is (docs/testing.md#subtests), in its parent's process:
+// runs it in a child, like begin_case, and true there, which runs the body and
+// then `end_sub`. False here, once the subtest is reported; one that failed
+// fails its parent. False at once for a subtest not asked for by name.
+func begin_sub(anon name: str) -> bool {
+    let full = f"{_path}/{name}"
+    if not _selected(full) {
+        return false
+    }
+    let start = time.monotonic_ns()
+    io.flush_stdout()
+    let pid = unsafe.c_int(libc.fork())
+    if pid == 0 {
+        _in_child = true
+        _path = full
+        _failed = false
+        return true
+    }
+    // fail() marks this test failed too, as a subtest that fails does.
+    let saved = _failed
+    mut failed = true
+    if pid < 0 {
+        fail("the subtest's process could not be started")
+    } else {
+        failed = _child_failed(pid)
+    }
+    _failed = saved or failed
+    _print_result(full, :failed, :start)
     return false
+}
+
+// Ends a subtest's child.
+func end_sub() -> none {
+    end_case()
 }
 
 // Called after a test in its child: ends the child, telling begin_case whether
@@ -249,16 +331,21 @@ func report(anon name: str) -> none {
     if _skipped {
         return
     }
-    _total += 1
+    _print_result(name, failed: _failed, start: _case_start_ns)
+}
+
+// A test's `ok` or `FAIL` line, counted.
+func _print_result(anon name: str, failed: bool, start: int64) -> none {
+    _set_count(_TOTAL, _count(_TOTAL) + 1)
     mut status = "ok  "
-    if _failed {
-        _failures += 1
+    if failed {
+        _set_count(_FAILURES, _count(_FAILURES) + 1)
         status = "FAIL"
     }
-    mut took = "(" + format_duration(time.monotonic_ns() - _case_start_ns) + ")"
+    mut took = "(" + format_duration(time.monotonic_ns() - start) + ")"
     if _colour() {
         took = term.dim(took)
-        if _failed {
+        if failed {
             status = term.red(term.bold(status))
         } else {
             status = term.green(status)
@@ -270,7 +357,9 @@ func report(anon name: str) -> none {
 
 // Prints how many tests passed and returns the exit status: 1 if any failed.
 func summary() -> int64 {
-    if _only is str(name) and _total == 0 {
+    let total = _count(_TOTAL)
+    let failures = _count(_FAILURES)
+    if _only is str(name) and _count(_MATCHED) == 0 {
         io.write_stderr(f"no test named {name}\n")
         return 1
     }
@@ -278,15 +367,15 @@ func summary() -> int64 {
     if _start_ns >= 0 {
         elapsed = time.monotonic_ns() - _start_ns
     }
-    mut line = f"{_total - _failures}/{_total} passed in {format_duration(elapsed)}"
-    if _colour() and _failures > 0 {
+    mut line = f"{total - failures}/{total} passed in {format_duration(elapsed)}"
+    if _colour() and failures > 0 {
         line = term.red(term.bold(line))
     } else if _colour() {
         line = term.green(line)
     }
     io.write_stdout(f"\n{line}\n")
     io.flush_stdout()
-    if _failures > 0 {
+    if failures > 0 {
         return 1
     }
     return 0

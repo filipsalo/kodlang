@@ -355,6 +355,7 @@ module.exports = grammar({
         // read the same, so a statement is an expression_statement.
         $.throw_statement,
         $.assert_statement,
+        $.subtest_statement,
         $.yield_statement,
         $.select_statement,
         $.expression_statement,
@@ -424,6 +425,10 @@ module.exports = grammar({
     // line starts with.
     return_statement: ($) =>
       prec.right(seq("return", optional($._expression))),
+
+    // `test name { }` in a test: a subtest, named by any expression.
+    subtest_statement: ($) =>
+      seq("test", field("name", $._expression), field("body", $.block)),
 
     // `for cond { }`
     for_statement: ($) =>

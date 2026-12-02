@@ -1,0 +1,88 @@
+// A `test` inside a test is a subtest (docs/testing.md#subtests).
+
+import "kod/test_support"
+import "process"
+
+// What `kod test tests/support/subtests.kod` says, given `args` after it:
+// its status, and each result line's status and name.
+type Ran = struct {
+    status: int64
+    results: [str]
+    stdout: str
+    stderr: str
+}
+
+func run_subtests(anon args: [str]) -> Ran {
+    let r = process.run(["build/apps/kod/kod", "test", "tests/support/subtests.kod"] + args)
+    mut results: [str] = []
+    for line in r.stdout.split("\n") {
+        if line.starts_with("  ") {
+            let rest = line.trim()
+            let parts = rest[5..].split(" (")
+            results += [f"{rest[0..4].trim()} {" (".join(parts[..len(parts) - 1])}"]
+        }
+    }
+    return Ran(status: r.status, :results, stdout: r.stdout, stderr: r.stderr)
+}
+
+test "each subtest is reported under its parent, and fails only itself and its parents" {
+    let r = run_subtests([])
+    assert r.status == 1
+    let want = [
+        "ok table/1", "FAIL table/2", "ok table/3", "FAIL table",
+        "ok isolated/changes", "FAIL isolated/panics", "ok isolated/sees the parent's state", "FAIL isolated",
+        "ok nested/a/b", "ok nested/a/c", "ok nested/a", "ok nested/loop", "ok nested",
+        "ok plain",
+    ]
+    if r.results != want {
+        fail(f"results {", ".join(r.results)}\n{r.stdout}{r.stderr}")
+    }
+    assert r.stdout.contains("10/14 passed")
+    assert r.stderr.contains("assertion failed: (text.parse_int()? or 0) == want")
+    assert r.stderr.contains("panic: index 5 out of bounds")
+}
+
+test "--name picks a subtest, its parents and its own subtests" {
+    let one = run_subtests(["--name", "table/3"])
+    assert one.status == 0 and one.results == ["ok table/3", "ok table"]
+    let inner = run_subtests(["--name", "nested/a"])
+    assert inner.status == 0 and inner.results == ["ok nested/a/b", "ok nested/a/c", "ok nested/a", "ok nested"]
+    let parent = run_subtests(["--name", "table"])
+    assert parent.status == 1 and len(parent.results) == 4
+    let none_such = run_subtests(["--name", "table/9"])
+    assert none_such.status == 1 and none_such.stderr.contains("no test named table/9")
+}
+
+test "a subtest is only in a test's body, and break and continue can't leave it" {
+    let outside = test_support.snippet_errors("""
+    func helper() -> none {
+        test "x" {
+            assert true
+        }
+    }
+    """)
+    assert outside.contains("error: a subtest is written in a `test` block's body")
+    let in_literal = test_support.snippet_errors("""
+    test "t" {
+        let f = func() -> none {
+            test "x" {
+                assert true
+            }
+        }
+        f()
+    }
+    """)
+    assert in_literal.contains("error: a subtest is written in a `test` block's body")
+    let leaves = test_support.snippet_errors("""
+    test "t" {
+        for i in 0..3 {
+            test "x" {
+                break
+            }
+        }
+    }
+    """)
+    assert leaves.contains("error: `break` can't leave a subtest")
+    let named = test_support.file_errors("tests/subtest_errors.kod")
+    assert named.contains("tests/subtest_errors.kod:4:10: error: expected `str`, got `int64`")
+}

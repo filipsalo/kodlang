@@ -458,6 +458,8 @@ type SavedFunction = struct {
     value_return_stmts: [int64]
     loops: int64
     labels: [str] = []
+    in_test: bool = false
+    subtest_cut: bool = false
 }
 
 type Parser = shared struct {
@@ -541,6 +543,13 @@ type Parser = shared struct {
     spawns: int64 = 0
     // How many operators in parentheses, `(+)`, name a function of `ops`.
     op_functions: int64 = 0
+    // How many subtests, which call the runner in `testing`, imported as
+    // `#testing` (parse_subtest).
+    subtests: int64 = 0
+    // Whether a `test` block's body is being parsed (outside function
+    // literals in it), and whether the loops around are outside a subtest.
+    in_test: bool = false
+    subtest_cut: bool = false
     // The function being parsed: its `yield` statements, and the value each
     // sends (one with any is a generator, generator_body), and where it returns
     // a value.
@@ -3573,8 +3582,9 @@ type Parser = shared struct {
             }
             // A declaration can't be a statement: the block's `}` is missing.
             // Each block it is in ends here, and the declaration is parsed.
-            // A `func name` to the right of the module's declarations is a local function.
-            if self.at_decl_keyword() and not (self.at(.KwFunc) and not self.at_decl_start()) {
+            // A `func name` to the right of the module's declarations is a local
+            // function, and a `test` a subtest.
+            if self.at_decl_keyword() and not ((self.at(.KwFunc) or self.at(.KwTest)) and not self.at_decl_start()) {
                 self.record_error(f"error: expected `}` before {self.peek_kind().name()}, which starts a declaration", got: self.peek(), desync: true)
                 self.narrow_unwraps(unwraps, to: self.pos)
                 return self.fold_guards(stmts, :guards, to: self.pos)
@@ -3977,6 +3987,35 @@ type Parser = shared struct {
         return all
     }
 
+    // `test name { body }` in a test: a subtest (docs/testing.md#subtests),
+    // `if #testing.begin_sub(name) { body; #testing.end_sub() }`. begin_sub runs
+    // the body in a process of its own, which end_sub ends; the loops around
+    // stay outside it.
+    func parse_subtest(self) -> int64 {
+        let tok = self.advance()
+        let span = ast.Span(start: tok.start)
+        if not self.in_test {
+            self.record_error("error: a subtest is written in a `test` block's body", got: tok)
+        }
+        let name = self.parse_expr()
+        self.subtests += 1
+        let loops = self.loops
+        let labels = self.open_labels
+        let cut = self.subtest_cut
+        self.loops = 0
+        self.open_labels = []
+        self.subtest_cut = true
+        let body = self.parse_block()
+        self.loops = loops
+        self.open_labels = labels
+        self.subtest_cut = cut
+        self.skip_newlines()
+        let begin = self.select_call_expr("#testing", method: "begin_sub", args: [ast.CallArg(label: "", label_span: span, value: name)], :span)
+        let no_args: [ast.CallArg] = []
+        let end = self.alloc_stmt(ast.Stmt.ExprStmt(expr: self.select_call_expr("#testing", method: "end_sub", args: no_args, :span)))
+        return self.alloc_stmt(ast.Stmt.If(cond: begin, then_body: body + [end], else_body: []))
+    }
+
     func parse_stmt(self) -> int64 {
         if not self.record_refs {
             return self.parse_stmt_now()
@@ -3990,6 +4029,10 @@ type Parser = shared struct {
 
     func parse_stmt_now(self) -> int64 {
         self.skip_newlines()
+
+        if self.at(.KwTest) {
+            return self.parse_subtest()
+        }
 
         // let declaration (with optional refutable-pattern form)
         if self.try_consume(.KwLet) {
@@ -4301,7 +4344,11 @@ type Parser = shared struct {
 
         // break / continue
         if (self.at(.KwBreak) or self.at(.KwContinue)) and self.loops == 0 {
-            self.record_error(f"error: {self.peek_kind().name()} is only for the body of a `for` loop", got: self.peek())
+            if self.subtest_cut {
+                self.record_error(f"error: {self.peek_kind().name()} can't leave a subtest", got: self.peek())
+            } else {
+                self.record_error(f"error: {self.peek_kind().name()} is only for the body of a `for` loop", got: self.peek())
+            }
             self.advance()
             self.skip_newlines()
             return self.alloc_stmt(ast.Stmt.ExprStmt(expr: self.unreachable_value()))
@@ -4456,10 +4503,12 @@ type Parser = shared struct {
     // Starts a function's body: the outer one's yields and returns, for
     // leave_function.
     func enter_function(self) -> SavedFunction {
-        let outer = SavedFunction(yields: self.yields, yield_values: self.yield_values, value_returns: self.value_returns, value_return_stmts: self.value_return_stmts, loops: self.loops, labels: self.open_labels)
+        let outer = SavedFunction(yields: self.yields, yield_values: self.yield_values, value_returns: self.value_returns, value_return_stmts: self.value_return_stmts, loops: self.loops, labels: self.open_labels, in_test: self.in_test, subtest_cut: self.subtest_cut)
         self.loops = 0
         self.open_labels = []
         self.pending_label = ""
+        self.in_test = false
+        self.subtest_cut = false
         self.yields = []
         self.yield_values = []
         self.value_returns = []
@@ -4475,6 +4524,8 @@ type Parser = shared struct {
         self.value_return_stmts = outer.value_return_stmts
         self.loops = outer.loops
         self.open_labels = outer.labels
+        self.in_test = outer.in_test
+        self.subtest_cut = outer.subtest_cut
     }
 
     // `break name` or `continue name`: the loop it names, which must be around it.
@@ -4823,7 +4874,9 @@ type Parser = shared struct {
             let raw: str = tok.value
             let display: str = parse_string_value(raw)
             let binding_mark = self.binding_exprs
+            self.in_test = true
             mut body: [int64] = self.parse_block()
+            self.in_test = false
             let empty_params: [ast.Param] = []
             let func_decl: ast.FuncDecl = ast.FuncDecl(name: "test", name_span: ast.Span(start: tok.start), params: empty_params, return_typ: 0, :body, doc: "", expr_binds: self.binding_exprs > binding_mark)
             mut id: int64 = self.alloc_func_decl(func_decl)
@@ -5167,6 +5220,10 @@ type Parser = shared struct {
         if self.spawns > 0 {
             let no_items: [str] = []
             decls = [ast.Decl.Import(module_name: "tasks", local_name: "#spawn", items: no_items)] + decls
+        }
+        if self.subtests > 0 {
+            let no_items: [str] = []
+            decls = [ast.Decl.Import(module_name: "testing", local_name: "#testing", items: no_items)] + decls
         }
         return ast.Module(:decls)
     }

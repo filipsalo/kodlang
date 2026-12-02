@@ -88,6 +88,45 @@ and exits 1. The test binary takes the name from the environment variable
 ./kod test stdlib/map_test.kod --name "map lookup hits"
 ```
 
+## Subtests
+
+A `test` inside a test is a subtest: a test of its own, run and reported
+under its parent's name and a `/`. Its name is any `str` expression, so a loop
+makes one subtest per case of a table:
+
+```kod
+test "parse_int" {
+    let cases = [("12", 12), ("-3", -3), ("x", 0)]
+    for (text, want) in cases {
+        test text {
+            assert (text.parse_int()? or 0) == want
+        }
+    }
+}
+```
+
+```
+  ok   parse_int/12 (310 μs)
+  ok   parse_int/-3 (290 μs)
+  ok   parse_int/x (301 μs)
+  ok   parse_int (1.21 ms)
+```
+
+- The parent's own code runs once, in order; a subtest runs where the parent
+  reaches it, so what comes before it is its setup, and the parent's locals are
+  there for it.
+- Each subtest runs in a process of its own, like every test: a failed
+  `assert`, a `fail` or a panic fails that subtest and no other, and what it
+  changes (locals, module variables) stays in it. The next subtest starts from
+  the parent's state.
+- A failed subtest fails its parent. Every subtest counts in the summary.
+- Subtests nest: a subtest's subtests are named `parent/sub/subsub`.
+- `--name parse_int/-3` runs that subtest alone: its parent runs too, as far as
+  it needs to reach it, and the parent's other subtests are left out.
+  `--name parse_int` runs the parent with all its subtests.
+- A subtest is written in a test's body, not in a function a test calls or a
+  function literal. `break` and `continue` can't leave it; `return` ends it.
+
 ## Each test in a process of its own
 
 Each test runs in a child process of the test binary, made with `fork` just
