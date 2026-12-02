@@ -3991,6 +3991,31 @@ type Parser = shared struct {
     // `if #testing.begin_sub(name) { body; #testing.end_sub() }`. begin_sub runs
     // the body in a process of its own, which end_sub ends; the loops around
     // stay outside it.
+    // The source of the two sides of an asserted comparison, split at its
+    // operator: the one comparison token outside any brackets. Empty when the
+    // assert isn't a comparison.
+    func assert_sides(self, anon first_tok: int64, expr_start: int64, expr_end: int64, value: int64) -> [str] {
+        let .Binary(_lhs, op, _rhs) = self.exprs[value] else { return [] }
+        match op {
+            .Eq | .Ne | .Lt | .Le | .Gt | .Ge -> none
+            else return []
+        }
+        mut depth = 0
+        for tok in self.tokens[first_tok..self.pos] {
+            match tok.kind {
+                .OpenParen | .OpenBracket | .OpenCurly -> depth += 1
+                .CloseParen | .CloseBracket | .CloseCurly -> depth -= 1
+                .EqualEqual | .NotEqual | .LessThan | .LessEqual | .GreaterThan | .GreaterEqual -> {
+                    if depth == 0 {
+                        return [self.source[expr_start..tok.start].trim(), self.source[tok.end..expr_end].trim()]
+                    }
+                }
+                else none
+            }
+        }
+        return []
+    }
+
     func parse_subtest(self) -> int64 {
         let tok = self.advance()
         let span = ast.Span(start: tok.start)
@@ -4131,12 +4156,14 @@ type Parser = shared struct {
         if self.at(.KwAssert) {
             let assert_tok: lexing.Token = self.advance()
             let span: ast.Span = ast.Span(start: assert_tok.start)
+            let first_tok = self.pos
             let expr_start: int64 = self.peek().start
             let value: int64 = self.parse_expr()
             let expr_end: int64 = self.tokens[self.pos - 1].end
             let source_text: str = self.source[expr_start..expr_end]
+            let sides = self.assert_sides(first_tok, :expr_start, :expr_end, :value)
             self.skip_newlines()
-            return self.alloc_stmt(ast.Stmt.Assert(expr: value, :source_text, :span))
+            return self.alloc_stmt(ast.Stmt.Assert(expr: value, :source_text, :sides, :span))
         }
 
         // `yield e` sends on the generator's channel, and ends the body once
@@ -5748,7 +5775,7 @@ type Renamer = shared struct {
             }
             .Return(value) -> self.expr(value)
             .Throw(value) -> self.expr(value)
-            .Assert(expr, _source_text, _span) -> self.expr(expr)
+            .Assert(expr, _source_text, _sides, _span) -> self.expr(expr)
             .ExprStmt(expr) -> self.expr(expr)
             .If(cond, then_body, else_body) -> {
                 self.expr(cond)

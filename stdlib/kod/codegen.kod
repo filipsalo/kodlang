@@ -5540,7 +5540,7 @@ type Codegen = shared struct {
             .MatchStmt(subject, _a) -> return self.p.expr_spans[subject].start
             .LetElse(_p, value, _e) -> return self.p.expr_spans[value].start
             .Throw(value) -> return self.p.expr_spans[value].start
-            .Assert(expr, _s, _sp) -> return self.p.expr_spans[expr].start
+            .Assert(expr, _s, _sides, _sp) -> return self.p.expr_spans[expr].start
             else return 0
         }
     }
@@ -9683,7 +9683,7 @@ type Codegen = shared struct {
                 .Return(value) -> out += self.expr_writes(value, :name, :looped)
                 .Throw(value) -> out += self.expr_writes(value, :name, :looped)
                 .ExprStmt(expr) -> out += self.expr_writes(expr, :name, :looped)
-                .Assert(expr, _text, _span) -> out += self.expr_writes(expr, :name, :looped)
+                .Assert(expr, _text, _sides, _span) -> out += self.expr_writes(expr, :name, :looped)
                 .If(cond, then_body, else_body) -> {
                     out += self.expr_writes(cond, :name, :looped)
                     out += self.name_writes(then_body, :name, :looped)
@@ -12385,7 +12385,7 @@ type Codegen = shared struct {
                 }
             }
             .Throw(value) -> self.collect_expr_vars(value)
-            .Assert(expr, _source_text, _span) -> self.collect_expr_vars(expr)
+            .Assert(expr, _source_text, _sides, _span) -> self.collect_expr_vars(expr)
             .ExprStmt(expr) -> self.collect_expr_vars(expr)
             .If(cond, then_body, else_body) -> {
                 self.collect_expr_vars(cond)
@@ -19492,7 +19492,7 @@ type Codegen = shared struct {
                 self.allow_reassign(self.pattern_tree_names(pattern))
             }
             .Throw(value) -> self.compile_throw(value)
-            .Assert(expr, source_text, span) -> self.compile_assert(expr, :source_text, :span)
+            .Assert(expr, source_text, sides, span) -> self.compile_assert(expr, :source_text, :sides, :span)
         }
     }
 
@@ -22881,24 +22881,106 @@ type Codegen = shared struct {
     // keep going, so multiple asserts surface in one run). Outside: a
     // straight `_kod_panic` (print + exit 1). Same syntax, intent matches
     // the surrounding context.
-    func compile_assert(self, anon expr_id: int64, source_text: str, span: ast.Span) -> none {
-        let val = self.compile_expr(expr_id)
-        self.check_bool(expr_id, need: "`assert` needs a `bool`", optional_hint: "; test it with `is not none`")
+    //
+    // A comparison computes each side once, into a hidden local, so a failure
+    // can add a line per side with its source and value (`_assert_side`).
+    func compile_assert(self, anon expr_id: int64, source_text: str, sides: [str], span: ast.Span) -> none {
+        mut cond = expr_id
+        mut shown: [int64] = []
+        if len(sides) == 2 and self.p.exprs[expr_id] is .Binary(lhs, op, rhs) {
+            let lhs_kind = self.chain_stash_kind(lhs, other: rhs, :op)
+            let rhs_kind = self.chain_stash_kind(rhs, other: lhs, :op)
+            if self.assert_shows(lhs_kind) and self.assert_shows(rhs_kind) {
+                let l = self.assert_side(lhs, kind: lhs_kind, :op, other_kind: rhs_kind)
+                let r = self.assert_side(rhs, kind: rhs_kind, :op, other_kind: lhs_kind)
+                cond = self.p.alloc_expr(ast.Expr.Binary(lhs: l, :op, rhs: r), span: self.p.expr_spans[expr_id])
+                shown = [l, r]
+            }
+        }
+        let val = self.compile_expr(cond)
+        self.check_bool(cond, need: "`assert` needs a `bool`", optional_hint: "; test it with `is not none`")
         mut reg = self.load(val)
         let ok_lbl = self.fresh("Lassert_ok")
         self.emit_jump_zero(reg, target: ok_lbl, nonzero: true)
         self.pool.free_reg(reg)
         let pos = self.format_position(span.start)
         let msg = f"{pos}: assertion failed: {source_text}"
-        let msg_lbl = self.intern_str(msg)
-        self.emit_op(.AddressPage, a: "x0", b: f"{msg_lbl}@PAGE")
-        self.emit_op(.Add, a: "x0", b: "x0", c: f"{msg_lbl}@PAGEOFF")
+        if len(shown) == 2 {
+            let at = self.p.expr_spans[expr_id]
+            mut text = self.p.alloc_expr(.StrLit(value: msg), span: at)
+            for i, side in shown {
+                // A side computed into a hidden local, or one that reads nothing
+                // but a name or a literal, can be shown without computing it again.
+                if self.emits_nothing(side) {
+                    let line = self.p.alloc_expr(.Call(callee: self.p.alloc_expr(.Ident(name: "_assert_side"), span: at), args: [
+                        ast.CallArg(label: "", label_span: at, value: self.p.alloc_expr(.StrLit(value: sides[i]), span: at)),
+                        ast.CallArg(label: "", label_span: at, value: self.assert_text(side)),
+                    ]), span: at)
+                    text = self.p.alloc_expr(.Binary(lhs: text, op: .Add, rhs: line), span: at)
+                }
+            }
+            self.mov_to(self.compile_expr(text), dest: "x0")
+        } else {
+            let msg_lbl = self.intern_str(msg)
+            self.emit_op(.AddressPage, a: "x0", b: f"{msg_lbl}@PAGE")
+            self.emit_op(.Add, a: "x0", b: "x0", c: f"{msg_lbl}@PAGEOFF")
+        }
         if self.in_test {
             self.emit_call("$testing$fail")
         } else {
             self.emit_call("_kod_panic")
         }
         self.emit_label(ok_lbl)
+    }
+
+    // Whether a failed assert can show a side of this kind: as an f-string
+    // shows it, or an optional as its value or `none`.
+    func assert_shows(self, anon kind: TypeKind) -> bool {
+        if kind is .KOptional(inner) {
+            return self.is_none_kind(kind) or self.printable_kind(inner)
+        }
+        return self.printable_kind(kind)
+    }
+
+    // A side of an asserted comparison, computed into a hidden local when
+    // computing it again could give something else. A literal, and an
+    // operand typed by the other side (`[]`, `.A`, `Some(1)`, a tuple), stay.
+    func assert_side(self, anon expr_id: int64, kind: TypeKind, op: ast.Op, other_kind: TypeKind) -> int64 {
+        match self.p.exprs[expr_id] {
+            .ArrayLit(_elements) -> return expr_id
+            .FloatLit(_text) -> return expr_id
+            .FuncLit(_decl_id) -> return expr_id
+            else none
+        }
+        if len(self.p.tuple_elements(expr_id)) > 0 or self.is_eq_ctor_operand(expr_id, :op, :other_kind) {
+            return expr_id
+        }
+        if not self.chain_operand_moves(expr_id, :kind) {
+            return expr_id
+        }
+        return self.stash_operand_as(expr_id, :kind)
+    }
+
+    // A side of a failed assert as text: a `str` quoted, so `"a "` and `"a"`
+    // tell apart, and an optional as its value or `none`.
+    func assert_text(self, anon expr_id: int64) -> int64 {
+        let kind = self.infer_kind(expr_id)
+        let span = self.p.expr_spans[expr_id]
+        mut helper = "_assert_show"
+        match kind {
+            .KStr -> helper = "_assert_quote"
+            .KOptional(inner) -> {
+                helper = "_opt_str"
+                if inner is .KStr {
+                    helper = "_assert_opt_quote"
+                }
+            }
+            else none
+        }
+        if self.is_none_kind(kind) {
+            return self.p.alloc_expr(.StrLit(value: "none"), :span)
+        }
+        return self.array_helper_call(helper, args: [expr_id], :span)
     }
 
     func compile_throw(self, anon value_id: int64) -> none {

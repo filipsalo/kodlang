@@ -40,9 +40,32 @@ test "this one will fail" {
 ```
 
 ```
-    foo_test.kod:3:5: assertion failed: n == 4
-FAIL this one will fail
+      foo_test.kod:3:5: assertion failed: n == 4
+        n = 7
+  FAIL this one will fail
 ```
+
+When the expression is a comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`), each side is
+computed once, and a failure shows the value of each side that isn't a literal, under
+its source text. Strings are quoted, so `"a "` and `"a"` tell apart:
+
+<!-- no-check -->
+```kod
+test "distance" {
+    assert distance("roygbv") == expected
+}
+```
+
+```
+      day2.kod:2:5: assertion failed: distance("roygbv") == expected
+        distance("roygbv") = 14
+        expected = 11
+  FAIL distance
+```
+
+A side shows as an f-string shows it, and an optional as its value or `none`. When a
+side has no text (a struct without `to_str` whose fields can't all be shown), the
+failure shows the expression alone, as for any other `assert`.
 
 Multiple asserts per test continue running — they accumulate failure messages but don't short-circuit, so a single test surfaces every failing condition at once.
 
