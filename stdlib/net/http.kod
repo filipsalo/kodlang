@@ -3268,6 +3268,47 @@ func answer_404(anon _req: Request) -> Response or Error {
 }
 
 // Answers requests: see docs/http.md#serving.
+// A listening socket the servers of several workers share, and the channel
+// that stops them, which `stop` closes (docs/http.md, "On every core"). A
+// value, so it can be sent to workers.
+type SharedListener = struct {
+    fd: int64
+    stopped: tasks.Channel[bool]
+
+    // The port it listens on.
+    func port(self) -> int64 {
+        return tcp.Listener(fd: self.fd).port()
+    }
+
+    // Stops every server on it.
+    func stop(self) -> none {
+        if not self.stopped.is_closed() {
+            self.stopped.close()
+        }
+    }
+
+    // Waits for SIGINT or SIGTERM, then stops every server on it; a second
+    // signal ends the program at once.
+    func stop_at_signal(self) -> none {
+        if signals.listen([.Int, .Term]) is signals.Signals(sigs) {
+            let _ = sigs.channel.receive()
+            sigs.stop()
+        }
+        self.stop()
+    }
+
+    // Closes the socket, once its servers have returned.
+    func close(self) -> none or Error {
+        try tcp.Listener(fd: self.fd).close()
+    }
+}
+
+// Listens on `host` and `port` for servers on several workers to share.
+func listen_shared(host: str = "127.0.0.1", port: int64) -> SharedListener or Error {
+    let l = try tcp.listen(host, :port, backlog: 1024)
+    return SharedListener(fd: l.fd, stopped: tasks.Channel[bool]())
+}
+
 type Server = shared struct {
     routes: Router? = none
     // Answers the requests when there are no routes.
@@ -3335,6 +3376,26 @@ type Server = shared struct {
         return came
     }
 
+    // Answers the requests that come to `listener`, shared with the servers of
+    // other workers, until it is stopped; then stops as `stop` does.
+    func serve_shared(self, anon listener: SharedListener) -> none or Error {
+        let watcher = spawn self.stop_when_closed(listener.stopped)
+        let served = self.serve(tcp.Listener(fd: listener.fd))
+        watcher.cancel()
+        try served
+    }
+
+    // Stops once `stopped` is closed (whether it did; a task's result, so it
+    // can be cancelled).
+    func stop_when_closed(self, anon stopped: tasks.Channel[bool]) -> bool {
+        let _ = stopped.receive()
+        if tasks.cancelled() {
+            return false
+        }
+        self.stop()
+        return true
+    }
+
     // Answers the requests that come to `l`, until `stop`.
     func serve(self, anon l: tcp.Listener) -> none or Error {
         if self.stopping {
@@ -3353,6 +3414,10 @@ type Server = shared struct {
         let accepted = tasks.Channel[Fd]()
         let acceptor = spawn self.accept(l, accepted)
         self.acceptor = acceptor
+        // `stop` may have come before there was an acceptor to cancel.
+        if self.stopping {
+            acceptor.cancel()
+        }
         for fd in accepted {
             self.last_conn += 1
             let conn = ServerConn(:fd, server: self)

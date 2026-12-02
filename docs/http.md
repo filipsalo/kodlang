@@ -675,6 +675,60 @@ cancelled and it returns a `TimedOut` error. It returns an error when accepting
 fails or its task is cancelled (`task.cancel()`) too; then the connections'
 tasks are cancelled and waited for.
 
+### On every core
+
+A `Server` and its connections run as tasks on one thread. To use every core,
+run a server in each [worker](tasks.md#workers), all taking connections from
+one listening socket, which the kernel hands to whichever is waiting:
+
+<!-- kod:
+import "net/http"
+import "net/http" { Request, Response, Router, Server, SharedListener, text }
+import "tasks"
+func hello(anon req: Request) -> Response or Error {
+    return text("hello\n")
+}
+-->
+```kod
+// What each worker serves: a Router can't be sent to another thread (its
+// handlers are function values), so each one builds its own.
+func routes() -> Router {
+    let r = Router()
+    r.get("/", hello)
+    return r
+}
+
+func serve(anon listener: SharedListener) -> none or Error {
+    try Server(routes: routes()).serve_shared(listener)
+}
+
+func main() -> none or Error {
+    let listener = try http.listen_shared(port: 8080)
+    mut workers: [tasks.Task[none or Error]] = []
+    for _ in 0..tasks.cores() {
+        workers += [spawn worker serve(listener)]
+    }
+    listener.stop_at_signal()
+    for w in workers {
+        try w.wait()
+    }
+    try listener.close()
+}
+```
+
+`http.listen_shared(host = "127.0.0.1", port:)` listens, as `run` does, and
+gives a `SharedListener`, a value with the socket and a way to stop the
+servers on it, which can be sent to workers; its `port()` is the port it
+got, for `port: 0`. `server.serve_shared(listener)` answers the requests
+that come to it, as `serve` does, until the listener is stopped; then it
+stops as `server.stop()` does and returns. The server's `host`, `port` and
+`stop_on_signals` aren't used, and it leaves signals alone.
+
+`listener.stop()` stops every server on it, and `listener.stop_at_signal()`
+waits for `SIGINT` or `SIGTERM` and then stops them; a second signal ends the
+program at once. `listener.close()` closes the socket, once the servers have
+returned. Each server has its own `max_connections`, timeouts and settings.
+
 ## Building and reading by hand
 
 `net/http` has what `client` is made of:

@@ -1,0 +1,56 @@
+// Servers on every core taking connections from one listening socket
+// (docs/http.md, "On every core").
+import "net/http"
+import "net/http" { Request, Response, Router, Server, SharedListener, respond }
+import "tasks"
+
+// A worker's routes: `/who` answers with the worker's number.
+func numbered_routes(anon number: int64) -> Router {
+    let r = Router()
+    r.get("/who", func(anon req: Request) -> Response or Error {
+        return respond(200, f"{number}")
+    })
+    return r
+}
+
+func serve(anon listener: SharedListener, number: int64) -> none or Error {
+    try Server(routes: numbered_routes(number)).serve_shared(listener)
+}
+
+func ask(anon url: str) -> str or Error {
+    let resp = try http.get(url)
+    return resp.text()
+}
+
+test "workers share a listener, and stop when it is stopped" {
+    let listener = must http.listen_shared(port: 0)
+    let url = f"http://127.0.0.1:{listener.port()}/who"
+    mut workers: [tasks.Task[none or Error]] = []
+    for n in 0..2 {
+        workers += [spawn worker serve(listener, number: n)]
+    }
+    // Requests at once, each on a connection of its own.
+    mut asked: [tasks.Task[str or Error]] = []
+    for _ in 0..20 {
+        asked += [spawn ask(url)]
+    }
+    for a in asked {
+        let got = must a.wait()
+        assert got == "0" or got == "1"
+    }
+    listener.stop()
+    for w in workers {
+        assert w.wait() is Ok(_)
+    }
+    must listener.close()
+    // Closed: nothing answers any more.
+    assert ask(url) is Err(_)
+}
+
+test "a stopped listener's servers return at once" {
+    let listener = must http.listen_shared(port: 0)
+    listener.stop()
+    let w = spawn worker serve(listener, number: 0)
+    assert w.wait() is Ok(_)
+    must listener.close()
+}
