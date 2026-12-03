@@ -1722,6 +1722,10 @@ type Codegen = shared struct {
     // emit_index_check's slow paths, waiting for an unconditional jump, and
     // those of the code around each loop being compiled.
     cold: [regalloc.Insn] = []
+    // The line-table row a cold block starts with, by its label: the line of
+    // the statement it came from, so a panic there reports that line rather
+    // than the one before where the block is placed.
+    cold_rows: Map[str, int64] = Map[str, int64]()
     // Lines for after the function's `ret` (emit_poll).
     poll_cold: [str] = []
     cold_stack: [[regalloc.Insn]] = []
@@ -13202,7 +13206,7 @@ type Codegen = shared struct {
         let i = regalloc.reg_of(idx)
         let n = regalloc.reg_of(len)
         let oob_lbl = f"{cold_lbl}_oob"
-        self.cold += [.Label(name: cold_lbl)]
+        self.start_cold(cold_lbl)
         self.cold += [regalloc.op(.Compare, a: i, b: regalloc.reg_of("#0"), c: regalloc.NO_REG, d: regalloc.NO_REG)]
         self.cold += [.Branch(kind: .If(cond: .Ge), reg: regalloc.NO_REG, target: oob_lbl)]
         self.cold += [regalloc.op(.Add, a: i, b: i, c: n, d: regalloc.NO_REG)]
@@ -13219,10 +13223,23 @@ type Codegen = shared struct {
         if len(self.cold) == 0 {
             return
         }
+        mut rows = false
         for insn in self.cold {
             self.out_buf.push(insn)
+            if insn is .Label(name) and self.cold_rows.get(name) is int64(line) {
+                self.func_lines_labels += [name]
+                self.func_lines_values += [line]
+                rows = true
+            }
         }
         self.cold = []
+        // The code after the blocks goes on with the line it was at.
+        if rows {
+            let lbl = self.fresh("Lline")
+            self.emit_label(lbl)
+            self.func_lines_labels += [lbl]
+            self.func_lines_values += [self.last_marked_line]
+        }
     }
 
     // `kod_bytes_le64(b, at)` with `b` in x0 and `at` in x1: the bytes
@@ -13937,6 +13954,14 @@ type Codegen = shared struct {
         self.emit_label(ok_lbl)
     }
 
+    // A cold block's label, with the current statement's line for a panic in it.
+    func start_cold(self, anon lbl: str) -> none {
+        self.cold += [.Label(name: lbl)]
+        if self.last_marked_line > 0 {
+            self.cold_rows[lbl] = self.last_marked_line
+        }
+    }
+
     // A jump, when `cond` holds, to a cold block that panics: an int64 overflowed.
     func emit_overflow_branch(self, anon cond: regalloc.Cond) -> none {
         let cold_lbl = self.fresh("Lovf")
@@ -13944,7 +13969,7 @@ type Codegen = shared struct {
         if self.dry_run {
             return
         }
-        self.cold += [.Label(name: cold_lbl)]
+        self.start_cold(cold_lbl)
         self.cold += [.Call(target: "_kod_int_overflow")]
     }
 
@@ -13966,7 +13991,7 @@ type Codegen = shared struct {
             return
         }
         let x16 = regalloc.reg_of("x16")
-        self.cold += [.Label(name: cold_lbl)]
+        self.start_cold(cold_lbl)
         self.cold += [.LoadConst(dst: x16, value: INT64_MIN)]
         self.cold += [regalloc.op(.Compare, a: regalloc.reg_of(dividend), b: x16)]
         self.cold += [.Branch(kind: .If(cond: .Ne), reg: regalloc.NO_REG, target: ok_lbl)]
@@ -25525,6 +25550,7 @@ type Codegen = shared struct {
         self.holds = []
         self.hold_free = []
         self.cold = []
+        self.cold_rows = Map[str, int64]()
         self.cold_stack = []
         self.poll_cold = []
         self.borrow_marks = []
