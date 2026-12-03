@@ -247,6 +247,7 @@
 
 ; ── Struct & enum bits ─────────────────────────────────────────────
 (struct_field name: (identifier) @property)
+(tuple_element name: (identifier) @property)
 (enum_variant name: (identifier) @constructor)
 (enum_variant_field first: (identifier) @property)
 (enum_variant_field second: (identifier) @property)

@@ -324,8 +324,16 @@ module.exports = grammar({
         ),
       ),
 
+    // A named tuple's elements have names: `type Pos = (row: int64, col: int64)`.
     tuple_type: ($) =>
-      seq("(", $._type, ",", $._type_list, ")"),
+      seq("(", $._tuple_element, ",", $._tuple_elements, ")"),
+
+    _tuple_elements: ($) => commas($._tuple_element, $._tuple_elements),
+
+    _tuple_element: ($) => choice($._type, $.tuple_element),
+
+    tuple_element: ($) =>
+      seq(field("name", $.identifier), ":", field("type", $._type)),
 
     _type_list: ($) => commas($._type, $._type_list),
 
