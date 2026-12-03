@@ -296,6 +296,8 @@ All of these work on bytes. For text that must be split at code points, use
 "hello".find("l")                      // 2, an int64?
 "hello".find("l", from: 3)             // 3
 "hello".find("z")                      // none
+"banana".count("an")                   // 2
+"aaaa".count("aa")                     // 2: matches don't overlap
 "abc".strip_prefix("a")                // "bc", a str?
 "abc".strip_suffix("x")                // none
 ```
@@ -303,7 +305,9 @@ All of these work on bytes. For text that must be split at code points, use
 `find` returns the byte offset of the first match at or after `from`
 (default 0; a `from` outside the string is clamped into it). The empty string
 is found at `from`. `strip_prefix` and `strip_suffix` return `none` when the
-string doesn't start or end that way. `""` is a prefix and a suffix of every
+string doesn't start or end that way. `count` gives how many times `needle` is
+in the string, counting from the left and going on after each match, so matches
+don't overlap; `""` is found at each byte offset, `len(s) + 1` times. `""` is a prefix and a suffix of every
 string.
 
 ## Splitting, trimming and joining

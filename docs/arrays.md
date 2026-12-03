@@ -324,6 +324,7 @@ that doesn't take the one a method uses is an error (see
 | Method | Gives |
 |--------|-------|
 | `xs.contains(x)` | whether an element is `==` to `x` |
+| `xs.count(x)` | how many elements are `==` to `x` |
 | `xs.index_of(x)` | where the first element `==` to `x` is; an `int64?`, `none` when none is |
 | `xs.min()`, `xs.max()` | the first of the smallest, or largest, elements by `<`; a `T?`, `none` when there are none |
 | `xs.reversed()` | the elements, last first, in a new array |
