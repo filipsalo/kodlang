@@ -128,6 +128,8 @@ else:
   `./`, each by path, and imports of one path in the order they were. A
   comment line between two imports moves with the one below it; one above a
   group stays where it is.
+- The **last import** has a blank line after it, or the comments just below it
+  do: comment lines followed by code take the blank line above them.
 - A **list** whose closing bracket starts a line ends with a comma: the
   arguments or parameters of a call or a `func`, and an array literal.
 - A **multi-line string**'s lines move with the line it starts on, so its
