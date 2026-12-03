@@ -129,10 +129,10 @@ test "parse_int" {
 ```
 
 ```
-  ok   parse_int/12 (310 μs)
-  ok   parse_int/-3 (290 μs)
-  ok   parse_int/x (301 μs)
-  ok   parse_int (1.21 ms)
+  ok   parse_int/12 (1.21 μs)
+  ok   parse_int/-3 (0.96 μs)
+  ok   parse_int/x (1.04 μs)
+  ok   parse_int (1.62 ms)
 ```
 
 - The parent's own code runs once, in order; a subtest runs where the parent
@@ -161,18 +161,21 @@ stores in a module-level variable, the next one doesn't see.
 
 ```
 stdlib/foo_test.kod
-  ok   one (1.20 ms)
+  ok   one (3.42 μs)
 panic: index 5 out of bounds for array of length 1
 backtrace:
   #0  test "boom" (stdlib/foo_test.kod:7)
   FAIL boom (1.35 ms)
       killed by SIGSEGV
   FAIL bad pointer (985 μs)
-  ok   three (1.30 ms)
+  ok   three (12.5 μs)
 ```
 
-A backtrace names a test's frame `test "<its name>"` and ends there. Starting
-the process costs about a millisecond, which the time shown includes.
+A backtrace names a test's frame `test "<its name>"` and ends there. The time
+shown is what the test's body took in its process, not the half a millisecond or
+so it costs to start and end that process, which varies more than most bodies
+take. A test whose process ended without saying (it panicked or crashed) shows
+the time from before it started to after it ended.
 
 ## Running code in a process of its own
 

@@ -31,10 +31,15 @@ let _TOTAL: int64 = 0
 let _FAILURES: int64 = 1
 // 1 once a test has the name asked for, or is under it.
 let _MATCHED: int64 = 2
+// How long the body of the test just ended took, in its child; -1 when the
+// child ended without saying (it panicked or crashed).
+let _TOOK: int64 = 3
 // When the first test started (for the summary) and when this one did; -1
 // before the first.
 mut _start_ns: int64 = -1
 mut _case_start_ns: int64 = -1
+// What this test's child said its body took (_child_took).
+mut _case_took_ns: int64 = -1
 mut _group_seen: bool = false
 // -1 until `_colour` has looked, then 0 or 1.
 mut _colour_known: int64 = -1
@@ -125,6 +130,7 @@ func reset() -> none {
         _start_ns = now
     }
     _case_start_ns = now
+    _case_took_ns = -1
     _failed = false
 }
 
@@ -142,15 +148,27 @@ func begin_case(anon name: str) -> bool {
     _print_module()
     reset()
     io.flush_stdout()
+    _set_count(_TOOK, -1)
     let pid = unsafe.c_int(libc.fork())
     if pid <= 0 {
         _in_child = pid == 0
+        _case_start_ns = time.monotonic_ns()
         return true
     }
     if _child_failed(pid) {
         _failed = true
     }
+    _case_took_ns = _child_took()
     return false
+}
+
+// What the child just waited for said its body took, else -1; the slot is
+// cleared again, so a parent that dies after its subtests ended doesn't pass
+// on their time as its own.
+func _child_took() -> int64 {
+    let took = _count(_TOOK)
+    _set_count(_TOOK, -1)
+    return took
 }
 
 // Waits for a test's child, and says whether the test failed; why, unless the
@@ -184,11 +202,13 @@ func begin_sub(anon name: str) -> bool {
     }
     let start = time.monotonic_ns()
     io.flush_stdout()
+    _set_count(_TOOK, -1)
     let pid = unsafe.c_int(libc.fork())
     if pid == 0 {
         _in_child = true
         _path = full
         _failed = false
+        _case_start_ns = time.monotonic_ns()
         return true
     }
     // fail() marks this test failed too, as a subtest that fails does.
@@ -200,7 +220,7 @@ func begin_sub(anon name: str) -> bool {
         failed = _child_failed(pid)
     }
     _failed = saved or failed
-    _print_result(full, :failed, :start)
+    _print_result(full, :failed, :start, took: _child_took())
     return false
 }
 
@@ -215,6 +235,7 @@ func end_case() -> none {
     if not _in_child {
         return none
     }
+    _set_count(_TOOK, time.monotonic_ns() - _case_start_ns)
     io.flush_stdout()
     mut code = 0
     if _failed {
@@ -332,27 +353,32 @@ func report(anon name: str) -> none {
     if _skipped {
         return
     }
-    _print_result(name, failed: _failed, start: _case_start_ns)
+    _print_result(name, failed: _failed, start: _case_start_ns, took: _case_took_ns)
 }
 
-// A test's `ok` or `FAIL` line, counted.
-func _print_result(anon name: str, failed: bool, start: int64) -> none {
+// A test's `ok` or `FAIL` line, counted, with `took` as its time, or the time
+// since `start` when that is -1.
+func _print_result(anon name: str, failed: bool, start: int64, took: int64) -> none {
     _set_count(_TOTAL, _count(_TOTAL) + 1)
     mut status = "ok  "
     if failed {
         _set_count(_FAILURES, _count(_FAILURES) + 1)
         status = "FAIL"
     }
-    mut took = "(" + format_duration(time.monotonic_ns() - start) + ")"
+    mut ns = took
+    if ns < 0 {
+        ns = time.monotonic_ns() - start
+    }
+    mut shown = "(" + format_duration(ns) + ")"
     if _colour() {
-        took = term.dim(took)
+        shown = term.dim(shown)
         if failed {
             status = term.red(term.bold(status))
         } else {
             status = term.green(status)
         }
     }
-    io.write_stdout(f"  {status} {name} {took}\n")
+    io.write_stdout(f"  {status} {name} {shown}\n")
     io.flush_stdout()
 }
 
