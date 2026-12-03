@@ -159,7 +159,10 @@ it. From that it gives:
   function may have to take. These aren't compile errors: `kod build`
   doesn't report them.
 - **Hover**: the type of a name, a declaration with its doc comment, or a
-  function's signature.
+  function's or method's signature and doc comment, `str`'s and arrays' methods
+  included. A signature is shown as declared, on one line: with its type
+  parameters and defaults (`func sort.sorted_by_key[T, K](anon xs: [T], key:
+  func(T) -> K) -> [T]`).
 - **Go to definition** of a function, method, type or field.
 - **Completion** after `.` (a value's methods and fields, a module's
   functions); after a `.` that starts a value or pattern, the variants of
@@ -170,7 +173,7 @@ it. From that it gives:
   declared before the cursor in its function.
 - **Signature help**: typing a call shows the function's parameters, with
   the one being typed marked, by its label once one is written (`to: `) and
-  by position before that.
+  by position before that; in an f-string's `{…}`, the call there.
 - **Inlay hints**: the type of each `let` or `mut` without one written, and
   of a `for` loop's variable, after its name (`let n: int64 = len(xs)`). A
   tuple's names (`let (a, b) = ...`) get none.

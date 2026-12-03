@@ -693,6 +693,13 @@ func receiver_kind(cg: codegen.Codegen, source: str, dot: int64) -> codegen.Type
         }
         return held
     }
+    // A string literal, f-string or raw one, and a character literal.
+    if last == '"' {
+        return .KStr
+    }
+    if last == '\'' {
+        return .KInt64
+    }
     if is_word_byte(last) {
         mut start = end
         for start > 0 and is_word_byte(source[start - 1]) {
@@ -866,6 +873,90 @@ type Described = struct {
     doc: str
 }
 
+// The signature and doc comment of the function `sig` is, shown as `name`.
+func described(cg: codegen.Codegen, name: str, sig: codegen.SigInfo) -> Described {
+    mut doc = ""
+    if sig.decl_id > 0 and sig.decl_id < len(sig.src_p.func_decls) {
+        doc = sig.src_p.func_decls[sig.decl_id].doc
+    }
+    return Described(signature: signature_of(:cg, :name, :sig, parser: sig.src_p, decl_id: sig.decl_id), :doc)
+}
+
+// A function's signature, shown as `name`: its header as its source writes it,
+// which keeps type parameters and defaults; else as the compiler sees it.
+func signature_of(cg: codegen.Codegen, name: str, sig: codegen.SigInfo, parser: parsing.Parser, decl_id: int64) -> str {
+    let header = decl_header(parser, :decl_id, :name)
+    if len(header) > 0 {
+        return header
+    }
+    return cg.func_signature_display(:name, :sig)
+}
+
+// The header of declaration `decl_id` of `p`, from its name to before its
+// body, on one line and with `name` for its name: `func sort.sorted_by_key[T,
+// K](anon xs: [T], key: func(T) -> K) -> [T]`. Comments and a list's last
+// comma are left out. "" when it can't be found.
+func decl_header(anon p: parsing.Parser, decl_id: int64, name: str) -> str {
+    if decl_id <= 0 or decl_id >= len(p.func_decls) {
+        return ""
+    }
+    let at = p.func_decls[decl_id].name_span.start
+    if at <= 0 or at >= len(p.source) {
+        return ""
+    }
+    // A header is short: a few lines are enough to lex.
+    mut end = at + 4000
+    if end > len(p.source) {
+        end = len(p.source)
+    }
+    let source = p.source[at..end]
+    let tokens = lexing.Lexer(:source, pos: 0, start: 0).lex()
+    if len(tokens) == 0 or not (tokens[0].kind is .Identifier) or tokens[0].value != p.func_decls[decl_id].name {
+        return ""
+    }
+    mut out = f"func {name}"
+    mut depth = 0
+    mut prev_end = tokens[0].end
+    mut prev: lexing.TokenKind = .Identifier
+    for t in tokens[1..] {
+        if depth == 0 and (t.kind is .OpenCurly or t.kind is .EOL or t.kind is .EOF) {
+            break
+        }
+        if t.kind is .Comment or t.kind is .EOL or t.kind is .EOF {
+            continue
+        }
+        let closes = is_close_token(t.kind)
+        mut gap = source[prev_end..t.start]
+        if gap.contains("\n") {
+            gap = " "
+            if is_open_token(prev) or closes {
+                gap = ""
+            }
+        }
+        if closes and prev is .Comma {
+            out = out[..-1]
+            gap = ""
+        }
+        out += gap + source[t.start..t.end]
+        if is_open_token(t.kind) {
+            depth += 1
+        } else if closes {
+            depth -= 1
+        }
+        prev_end = t.end
+        prev = t.kind
+    }
+    return out
+}
+
+func is_open_token(anon k: lexing.TokenKind) -> bool {
+    return k is .OpenParen or k is .OpenBracket or k is .OpenCurly
+}
+
+func is_close_token(anon k: lexing.TokenKind) -> bool {
+    return k is .CloseParen or k is .CloseBracket or k is .CloseCurly
+}
+
 // What the name `word` at `word_start` (the cursor at `offset`) in `text`
 // calls: a method of its receiver's type, a function of the buffer or an
 // import, a type, or the first method of that name of any struct, enum or
@@ -873,13 +964,14 @@ type Described = struct {
 func describe(cg: codegen.Codegen, text: str, offset: int64, word_start: int64, word: str) -> Described {
     mut signature: str = ""
     mut doc: str = ""
-    // A method of the receiver's struct, when its type is known.
+    // A method of the receiver's type, when it is known: a struct's, or one
+    // of `str`, a number, `bool` or an array (stdlib/primitives).
     if word_start > 0 and text[word_start - 1] == '.' {
         let owner = receiver_struct(:cg, source: text, dot: word_start - 1)
         if owner >= 0 {
             for m in cg.structs[owner].methods {
                 if m.name == word and m.decl_id >= 0 {
-                    signature = cg.func_signature_display(name: f"{cg.structs[owner].name}.{m.name}", sig: m.sig)
+                    signature = signature_of(:cg, name: f"{cg.structs[owner].name}.{m.name}", sig: m.sig, parser: cg.structs[owner].src_p, decl_id: m.decl_id)
                     doc = cg.structs[owner].src_p.func_decls[m.decl_id].doc
                 }
             }
@@ -887,11 +979,25 @@ func describe(cg: codegen.Codegen, text: str, offset: int64, word_start: int64, 
                 return Described(:signature, :doc)
             }
         }
+        if receiver_kind(:cg, source: text, dot: word_start - 1) is Some(kind) {
+            if kind.is_array() {
+                for m in cg.array_methods {
+                    if m.name == word and (m.elem is .KUnknown or cg.same_kind(m.elem, kind.array_elem())) {
+                        return described(:cg, name: word, sig: m.fn_ref.sig)
+                    }
+                }
+            }
+            for pm in cg.prim_methods {
+                if pm.name == word and cg.same_kind(pm.kind, kind) {
+                    return described(:cg, name: f"{cg.kind_display(kind)}.{word}", sig: pm.sig)
+                }
+            }
+        }
     }
     mut i: int64 = 0
     for i < len(cg.func_names) {
         if cg.func_names[i] == word {
-            signature = cg.func_signature_display(name: word, sig: cg.func_sigs[i])
+            signature = signature_of(:cg, name: word, sig: cg.func_sigs[i], parser: cg.func_sigs[i].src_p, decl_id: cg.func_sigs[i].decl_id)
             doc = cg.func_docs[i]
             i = len(cg.func_names)
         } else {
@@ -900,8 +1006,10 @@ func describe(cg: codegen.Codegen, text: str, offset: int64, word_start: int64, 
     }
     if len(signature) == 0 {
         for f in cg.import_fns {
-            if f.name == word {
-                signature = cg.func_signature_display(name: f"{f.module}.{f.name}", sig: f.sig)
+            if f.name == word and len(signature) == 0 {
+                let found = described(:cg, name: f"{f.module}.{f.name}", sig: f.sig)
+                signature = found.signature
+                doc = found.doc
             }
         }
     }
@@ -930,11 +1038,11 @@ func describe(cg: codegen.Codegen, text: str, offset: int64, word_start: int64, 
                 for not found and mi < len(cg.structs[smi].methods) {
                     let m: codegen.MethodInfo = cg.structs[smi].methods[mi]
                     if m.name == word and m.decl_id >= 0 {
-                        signature = cg.func_signature_display(name: f"{cg.structs[smi].name}.{m.name}", sig: m.sig)
                         // Methods don't have a parallel `func_docs` —
                         // pull straight off the FuncDecl in the struct's
                         // home parser.
                         let src_p: parsing.Parser = cg.structs[smi].src_p
+                        signature = signature_of(:cg, name: f"{cg.structs[smi].name}.{m.name}", sig: m.sig, parser: src_p, decl_id: m.decl_id)
                         doc = src_p.func_decls[m.decl_id].doc
                         found = true
                     }
@@ -950,7 +1058,7 @@ func describe(cg: codegen.Codegen, text: str, offset: int64, word_start: int64, 
             if len(signature) == 0 and len(e.def_path) > 0 {
                 for m in e.methods {
                     if len(signature) == 0 and m.name == word and m.decl_id >= 0 {
-                        signature = cg.func_signature_display(name: f"{e.name}.{m.name}", sig: m.sig)
+                        signature = signature_of(:cg, name: f"{e.name}.{m.name}", sig: m.sig, parser: e.src_p, decl_id: m.decl_id)
                         doc = e.src_p.func_decls[m.decl_id].doc
                     }
                 }
@@ -962,7 +1070,7 @@ func describe(cg: codegen.Codegen, text: str, offset: int64, word_start: int64, 
             if len(signature) == 0 and len(iface.def_path) > 0 {
                 for m in iface.methods {
                     if len(signature) == 0 and m.name == word {
-                        signature = cg.func_signature_display(name: f"{iface.name}.{m.name}", sig: m.sig)
+                        signature = signature_of(:cg, name: f"{iface.name}.{m.name}", sig: m.sig, parser: m.sig.src_p, decl_id: m.sig.decl_id)
                         if m.sig.decl_id > 0 {
                             doc = m.sig.src_p.func_decls[m.sig.decl_id].doc
                         }
@@ -1638,9 +1746,23 @@ type OpenCall = struct {
 }
 
 // The innermost call whose `(` is open at `offset`, none when the innermost
-// open bracket isn't a call's.
+// open bracket isn't a call's. In an f-string's `{…}`, the call in it.
 func open_call(anon source: str, offset: int64) -> OpenCall? {
-    let tokens = lexing.Lexer(source: source[..offset], pos: 0, start: 0).lex()
+    return open_call_from(source, from: 0, :offset)
+}
+
+func open_call_from(anon source: str, from: int64, offset: int64) -> OpenCall? {
+    let tokens = lexing.Lexer(source: source[from..offset], pos: 0, start: 0).lex()
+    mut last = len(tokens) - 1
+    for last >= 0 and (tokens[last].kind is .EOF or tokens[last].kind is .EOL) {
+        last -= 1
+    }
+    if last >= 0 and tokens[last].kind is .FStringLit and from + tokens[last].end == offset {
+        let start = from + tokens[last].start
+        if open_interpolation(source[start..offset]) is int64(at) {
+            return open_call_from(source, from: start + at, :offset)
+        }
+    }
     // The indexes of the brackets still open.
     mut open: [int64] = []
     for i, t in tokens {
@@ -1678,7 +1800,50 @@ func open_call(anon source: str, offset: int64) -> OpenCall? {
         label = tokens[arg_start + 1].value
     }
     let name = tokens[paren - 1]
-    return OpenCall(name: name.value, name_start: name.start, :argument, :label)
+    return OpenCall(name: name.value, name_start: from + name.start, :argument, :label)
+}
+
+// Where the code of the `{…}` still open at the end of `text`, an f-string cut
+// short, starts; none when the end isn't in one.
+func open_interpolation(anon text: str) -> int64? {
+    mut i = 2
+    let triple = text.starts_with("f\"\"\"")
+    if triple {
+        i = 4
+    }
+    mut depth = 0
+    mut start = 0
+    for i < len(text) {
+        let c = text[i]
+        if depth == 0 {
+            if c == '\\' {
+                i += 1
+            } else if c == '{' {
+                depth = 1
+                start = i + 1
+            } else if c == '"' and not triple {
+                return none
+            }
+        } else if c == '"' {
+            // A string in the code: skipped whole.
+            i += 1
+            for i < len(text) and text[i] != '"' {
+                if text[i] == '\\' {
+                    i += 1
+                }
+                i += 1
+            }
+        } else if c == '{' {
+            depth += 1
+        } else if c == '}' {
+            depth -= 1
+        }
+        i += 1
+    }
+    if depth > 0 {
+        return start
+    }
+    return none
 }
 
 // The byte ranges of the parameters in a signature `func name(a: T, ...)`.
@@ -1713,6 +1878,9 @@ func parameter_label(anon text: str) -> str {
     if text.starts_with("anon ") {
         return ""
     }
+    if text.starts_with("mut ") {
+        return parameter_label(text[4..])
+    }
     mut end = 0
     for end < len(text) and is_ident_char(text[end]) {
         end += 1
@@ -1740,7 +1908,7 @@ func handle_signature_help(id_val: json.Value, params: json.Value) -> none {
     }
     mut spans = parameter_spans(found.signature)
     // A method's receiver isn't an argument.
-    if len(spans) > 0 and found.signature[spans[0].0..spans[0].1] == "self" {
+    if len(spans) > 0 and parameter_label(found.signature[spans[0].0..spans[0].1]) == "self" {
         spans = spans[1..]
     }
     mut active = call.argument
