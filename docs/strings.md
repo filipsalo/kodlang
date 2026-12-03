@@ -213,6 +213,14 @@ Escape sequences work the same as in regular strings.
 Each content line must be indented at least as far as the closing
 `"""`; a content line with less indent is a lex error.
 
+A `"""` string that opens and closes on one line is the text between, as it is,
+with nothing dedented. It suits a short text with `"` in it:
+
+```kod
+let quoted = """say "hi" twice"""      // say "hi" twice
+let pattern = r"""\d+ "\w+" """         // \d+ "\w+" and a space
+```
+
 ## Length
 
 <!-- kod: let s = "hello" -->
