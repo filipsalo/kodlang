@@ -495,6 +495,9 @@ type Parser = shared struct {
     // Where the last statement of the block parsed last begins, or -1.
     last_stmt_at: int64 = -1
     func_decls: [ast.FuncDecl]
+    // The named tuples the module declares, `type Pos = (row: int64, col: int64)`:
+    // structs whose fields are numbered too.
+    tuple_structs: [str] = []
 
     // Errors accumulated by `expect`/`expect_identifier` when the
     // next token doesn't have the expected kind. Empty means the
@@ -981,9 +984,10 @@ type Parser = shared struct {
         mut span: ast.Span = self.here()
         // A group: `(T)`, as in `(A | B)?` or `(func() -> int64) | str`.
         if self.try_consume(.OpenParen) {
+            let named = self.skip_element_name(reported: false)
             mut inner: int64 = self.parse_type_expr()
             if self.at(.Comma) {
-                inner = self.parse_tuple_type(inner, :span)
+                inner = self.parse_tuple_type(inner, :span, :named)
             }
             self.expect(.CloseParen)
             if self.try_consume(.Question) {
@@ -1088,12 +1092,60 @@ type Parser = shared struct {
         return self.alloc_type(ast.TypeExpr.Union(:members), :span)
     }
 
+    // `type Name = (a: A, b: B)`, from its `(`: a struct whose fields are numbered
+    // too (codegen's is_tuple_like).
+    func parse_named_tuple(self, name: str, name_span: ast.Span, type_params: [str]) -> ast.Decl {
+        let span = self.here()
+        self.expect(.OpenParen)
+        mut fields: [ast.StructField] = []
+        mut n = 0
+        for not self.at(.CloseParen) and not self.at(.EOL) and not self.at(.EOF) {
+            n += 1
+            let field_span = self.here()
+            if self.at(.Identifier) and self.peek_kind_at(1) == .Colon {
+                let field = self.advance().value
+                self.advance()
+                fields += [ast.StructField(name: field, typ: self.parse_type_expr(), default_expr: 0, name_span: field_span)]
+            } else {
+                self.record_error("error: a named tuple names each element: expected `name: type`", got: self.peek())
+                let _unnamed = self.parse_type_expr()
+            }
+            if not self.try_consume(.Comma) {
+                break
+            }
+        }
+        self.expect(.CloseParen)
+        self.check_tuple_len(n, :span)
+        self.skip_newlines()
+        self.tuple_structs += [name]
+        return ast.Decl.Struct(:name, :name_span, :type_params, :fields, methods: [], shared: false)
+    }
+
+    // `name:` before an element of a tuple type written outside a `type`
+    // declaration: an error, unless `reported`, and the element's type is read as
+    // if it weren't there. Whether there was one.
+    func skip_element_name(self, reported: bool) -> bool {
+        if self.at(.Identifier) and self.peek_kind_at(1) == .Colon {
+            if not reported {
+                self.record_error("error: only a `type` declaration names a tuple's elements", got: self.peek())
+            }
+            self.advance()
+            self.advance()
+            return true
+        }
+        return false
+    }
+
     // The rest of `(A, B)`, after its first type.
-    func parse_tuple_type(self, anon first: int64, span: ast.Span) -> int64 {
+    func parse_tuple_type(self, anon first: int64, span: ast.Span, named: bool) -> int64 {
         mut args = [first]
+        mut reported = named
         for self.try_consume(.Comma) {
             if self.at(.CloseParen) {
                 break
+            }
+            if self.skip_element_name(:reported) {
+                reported = true
             }
             args += [self.parse_type_expr()]
         }
@@ -4933,6 +4985,9 @@ type Parser = shared struct {
                 self.expect(.CloseBracket)
             }
             self.expect(.Equal)
+            if self.at(.OpenParen) and self.peek_kind_at(1) == .Identifier and self.peek_kind_at(2) == .Colon {
+                return self.parse_named_tuple(:name, :name_span, :type_params)
+            }
             // `shared struct`: `shared` is a word only here.
             mut shared = false
             if self.at(.Identifier) and self.peek().value == "shared" and self.peek_kind_at(1) == .KwStruct {

@@ -402,6 +402,8 @@ type StructInfo = shared struct {
     body_depth: int64 = 0
     // Declared `shared struct`; otherwise a value, copied on write.
     shared: bool = false
+    // A named tuple, `type Pos = (row: int64, col: int64)`.
+    tuple_like: bool = false
     name: str
     fields: [FieldInfo]
     methods: [MethodInfo]
@@ -2647,6 +2649,12 @@ type Codegen = shared struct {
         return template >= 0 and self.structs[template].name.starts_with("_Tuple") and self.structs[template].def_path == self.builtins_path
     }
 
+    // A tuple, or a named tuple (`type Pos = (row: int64, col: int64)`): built
+    // from a tuple literal, taken apart and ordered as one.
+    func is_tuple_like(self, anon idx: int64) -> bool {
+        return self.is_tuple(idx) or self.structs[self.struct_root(idx)].tuple_like
+    }
+
     // The tuple of `kinds`, or -1.
     func tuple_of(self, anon kinds: [TypeKind], span: ast.Span) -> int64 {
         let template_idx = self.find_struct_idx(f"_Tuple{len(kinds)}")
@@ -2681,7 +2689,7 @@ type Codegen = shared struct {
     func tuple_lit_for(self, anon value_id: int64, kind: TypeKind) -> int64 {
         let .KStruct(idx, _args) = kind else { return -1 }
         let n = len(self.p.tuple_elements(value_id))
-        if n == 0 or not self.is_tuple(idx) or len(self.structs[idx].fields) != n {
+        if n == 0 or not self.is_tuple_like(idx) or len(self.structs[idx].fields) != n {
             return -1
         }
         return idx
@@ -2692,7 +2700,7 @@ type Codegen = shared struct {
         let elements = self.p.tuple_elements(expr_id)
         mut args: [ast.CallArg] = []
         for i, e in elements {
-            args += [ast.CallArg(label: f"{i}", label_span: self.p.expr_spans[e], value: e)]
+            args += [ast.CallArg(label: self.structs[idx].fields[i].name, label_span: self.p.expr_spans[e], value: e)]
         }
         self.built_tuples[f"{expr_id} {self.p.path}"] = idx
         self.last_expr = expr_id
@@ -2723,7 +2731,7 @@ type Codegen = shared struct {
             self.report_cannot_infer(value_id, what: "this value")
             return
         }
-        if kind is .KStruct(idx, _args) and self.is_tuple(idx) {
+        if kind is .KStruct(idx, _args) and self.is_tuple_like(idx) {
             let has = len(self.structs[idx].fields)
             if has != n {
                 self.report_error(f"error: `{self.kind_display(kind)}` has {has} elements, not {n}", span: self.p.expr_spans[value_id])
@@ -2739,7 +2747,7 @@ type Codegen = shared struct {
         match kind {
             .KInt64 | .KFloat64 | .KStr | .KBytes -> return true
             .KStruct(idx, _args) -> {
-                if self.is_tuple(idx) {
+                if self.is_tuple_like(idx) {
                     return self.unordered_element(idx) < 0
                 }
                 return self.structs[idx].method_idx.contains("op_lt") and self.equatable_kind(kind)
@@ -2762,7 +2770,7 @@ type Codegen = shared struct {
     // What orders two tuples by `op`: a builtin's name, or "".
     func tuple_order(self, anon op: ast.Op, anon lhs_kind: TypeKind, anon rhs_kind: TypeKind) -> str {
         let .KStruct(idx, _args) = lhs_kind else { return "" }
-        if not self.is_tuple(idx) or not self.same_kind(lhs_kind, rhs_kind) or self.unordered_element(idx) >= 0 {
+        if not self.is_tuple_like(idx) or not self.same_kind(lhs_kind, rhs_kind) or self.unordered_element(idx) >= 0 {
             return ""
         }
         match op {
@@ -10901,8 +10909,15 @@ type Codegen = shared struct {
                         field_idx.set(field.name, fk)
                     }
                 }
+                // A named tuple's fields are numbered too: `p.0` is `p.row`.
+                let tuple_like = p.tuple_structs.contains(name)
+                if tuple_like {
+                    for fk in 0..len(field_infos) {
+                        field_idx.set(f"{fk}", fk)
+                    }
+                }
                 let no_template_args: [TypeKind] = []
-                self.structs += [StructInfo(:name, fields: field_infos, methods: method_infos, :method_idx, :field_idx, data_width: offset, module_prefix: prefix, src_p: p, type_param_names: type_params, template_idx: -1, template_args: no_template_args, def_path: p.path, def_span: name_span, key: f"{p.path}:{name}", :shared)]
+                self.structs += [StructInfo(:name, fields: field_infos, methods: method_infos, :method_idx, :field_idx, data_width: offset, module_prefix: prefix, src_p: p, type_param_names: type_params, template_idx: -1, template_args: no_template_args, def_path: p.path, def_span: name_span, key: f"{p.path}:{name}", :shared, :tuple_like)]
                 self.struct_idx.set(name, len(self.structs) - 1)
                 self.declare_type(name, path: p.path, ref: (len(self.structs) - 1) * 4)
             }
@@ -11472,7 +11487,7 @@ type Codegen = shared struct {
         if self.kind_has_unknown(kind) {
             return
         }
-        if kind is .KStruct(idx, _args) and self.is_tuple(idx) {
+        if kind is .KStruct(idx, _args) and self.is_tuple_like(idx) {
             let has = len(self.structs[idx].fields)
             if has != n {
                 self.report_error(f"error: `{self.kind_display(kind)}` has {has} elements, not {n}", :span)
@@ -14665,7 +14680,7 @@ type Codegen = shared struct {
             .KArrayEnum(_idx) -> return true
             .KArrayInterface(_idx) -> return true
             .KArrayOptional(_inner) -> return true
-            .KArrayStruct(idx) -> return self.is_tuple(idx)
+            .KArrayStruct(idx) -> return self.is_tuple_like(idx)
             else return false
         }
     }
@@ -14821,7 +14836,7 @@ type Codegen = shared struct {
             .KEnum(_idx) -> return true
             .KInterface(_idx) -> return true
             .KOptional(_inner) -> return true
-            .KStruct(idx, _args) -> return self.is_tuple(idx)
+            .KStruct(idx, _args) -> return self.is_tuple_like(idx)
             else return self.array_needs_conversion(kind)
         }
     }
@@ -14844,7 +14859,7 @@ type Codegen = shared struct {
             .KArrayInterface(_idx) -> return true
             .KArrayOptional(_inner) -> return true
             .KArrayArray(inner) -> return self.array_needs_conversion(inner)
-            .KArrayStruct(idx) -> return self.is_tuple(idx)
+            .KArrayStruct(idx) -> return self.is_tuple_like(idx)
             else return false
         }
     }
@@ -20194,7 +20209,7 @@ type Codegen = shared struct {
             }
             .KArrayEnum(elem_idx) -> return self.load(self.compile_typed_array_value(value_id, expected_elem: .KEnum(idx: elem_idx)))
             .KArrayStruct(elem_idx) -> {
-                if self.is_tuple(elem_idx) {
+                if self.is_tuple_like(elem_idx) {
                     return self.load(self.compile_typed_array_value(value_id, expected_elem: .KStruct(idx: elem_idx, type_args: [])))
                 }
                 return self.load(self.compile_expr(value_id))
@@ -20263,7 +20278,7 @@ type Codegen = shared struct {
             }
             .KArrayStruct(elem_idx) -> {
                 mut reg = ""
-                if self.is_tuple(elem_idx) {
+                if self.is_tuple_like(elem_idx) {
                     reg = self.load(self.compile_typed_array_value(value_id, expected_elem: .KStruct(idx: elem_idx, type_args: [])))
                 } else {
                     reg = self.load(self.compile_expr(value_id))
@@ -20408,7 +20423,7 @@ type Codegen = shared struct {
             }
             name = "op_r" + name[3..]
         }
-        if kind is .KStruct(tuple_idx, _tuple_args) and self.is_tuple(tuple_idx) {
+        if kind is .KStruct(tuple_idx, _tuple_args) and self.is_tuple_like(tuple_idx) {
             let odd = self.unordered_element(tuple_idx)
             if name == "op_lt" and odd >= 0 {
                 return f"; its element {odd}, a `{self.kind_display(self.structs[tuple_idx].fields[odd].kind)}`, has no `<`"

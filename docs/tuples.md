@@ -17,7 +17,8 @@ print(f"{n} is {word}")         // 3 is three
 
 Its type is the types of its elements in parentheses: `(int64, str)`, `[(int64, int64)]`,
 `(str, (bool, float64))?`. A tuple has two to eight elements; for more, or where the
-elements deserve names, declare a [struct](structs.md). `(x)` is just `x`.
+elements deserve names, declare a [struct](structs.md) or a
+[named tuple](#named-tuples). `(x)` is just `x`.
 
 ## Taking one apart
 
@@ -144,3 +145,31 @@ import "sort"
 assert (1, 9) < (2, 0) and (2, "a") < (2, "b")
 assert sort.sorted([(2, "b"), (1, "z"), (2, "a")]) == [(1, "z"), (2, "a"), (2, "b")]
 ```
+
+## Named tuples
+
+`type Name = (a: A, b: B, ...)` declares a struct whose fields are named and also
+numbered, so it is a struct and a tuple at once:
+
+```kod
+type Pos = (row: int64, col: int64)
+
+let p: Pos = (2, 3)                  // a tuple literal where a Pos goes
+let q = Pos(row: 2, col: 4)          // or built as a struct
+assert p.row == 2 and p.1 == 3
+let (row, col) = q
+assert (row, col) == (2, 4)
+assert p < q                         // ordered as a tuple is
+
+func right(anon p: Pos) -> Pos {
+    return (p.row, p.col + 1)
+}
+assert right(p) == q
+```
+
+It is a plain struct otherwise: a value, with `==`, hashing and text when its fields have
+them (`Pos(row: 2, col: 3)`), and it can have no methods. It is its own type, not a tuple:
+a `(int64, int64)` isn't a `Pos`, though a tuple literal is built as one where a `Pos`
+goes. It has two to eight elements, each with a name, as a tuple has; a type parameter
+can be in them (`type Pair[T] = (first: T, second: T)`). Names can't be given to the
+elements of a tuple type written anywhere else, such as `-> (row: int64, col: int64)`.
