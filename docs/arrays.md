@@ -465,6 +465,8 @@ mut seen = Counter(words)
 seen.add("cat", times: 2)
 assert seen.count("the") == 3
 assert seen.count("dog") == 0
+seen["dog"] += 1                       // seen[x] is seen.count(x)
+assert seen["dog"] == 1
 assert seen.most_common(2) == [("the", 3), ("cat", 3)]
 assert len(seen) == 5 and seen.total() == 10
 ```
@@ -475,7 +477,8 @@ assert len(seen) == 5 and seen.total() == 10
 | `Counter[T]()` | an empty one; `T` is a type a `Map` key can be |
 | `c.add(x, times = 1)` | adds `times` to `x`'s count (a negative `times` takes away; a count may go to 0 or below and stays) |
 | `c.add_all(xs)` | adds one for each item of `xs` |
-| `c.count(x)` | `x`'s count, 0 for an item never added |
+| `c.count(x)`, `c[x]` | `x`'s count, 0 for an item never added |
+| `c[x] = n`, `c[x] += n` | sets `x`'s count, or adds to it; an item set to 0 is still one of the counter's items |
 | `c.most_common(n)` | the `n` items with the highest counts, highest first, as `[(T, int64)]`; items with equal counts in the order they were first added; all of them when `n` is `len(c)` or more |
 | `c.least_common(n)` | the `n` items with the lowest counts, lowest first, the same way |
 | `c.most_common_values(n)`, `c.least_common_values(n)` | the items of `most_common(n)`, or `least_common(n)`, without their counts, as `[T]` |
