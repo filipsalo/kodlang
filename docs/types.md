@@ -384,8 +384,7 @@ substring `x`, and anything else what `c.contains(x)` gives, so a
 
 <!-- kod:
 import "sets" { Set }
-mut seen = Set[str]()
-seen.add("b")
+let seen = Set(["b", "c"])
 -->
 ```kod
 assert 2 in [1, 2, 3]
