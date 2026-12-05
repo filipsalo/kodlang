@@ -101,8 +101,8 @@ elements are; a shared struct's fields through any name that holds it (see
 
 ## Module-level constants
 
-A `let` at the top level of a module names a constant. It needs a type, and `mut`
-isn't allowed there:
+A `let` at the top level of a module names a constant. It needs a type, unless its value is
+one literal, and `mut` isn't allowed there:
 
 <!-- kod:
 type Mode = enum {
@@ -117,6 +117,21 @@ let GREETING: str = "hello, " + "world"
 let PRIMES: [int64] = [2, 3, 5, 7]
 let DEFAULT_MODE: Mode = Mode.Fast
 ```
+
+A value that is one literal gives the constant its type, so these need none:
+
+```kod
+let LIMIT = 10                  // int64
+let OFFSET = -3                 // int64
+let RATE = 0.25                 // float64
+let EXAMPLE = "[9] [*9] [/2]"   // str
+let VERBOSE = false             // bool
+let MARK = '?'                  // int64
+```
+
+Anything more, even `-3 + 1` or `[1, 2]`, needs its type written out (``a module-level
+constant needs a type unless its value is a literal: `let NAME: T = ...` ``), as do
+`b"..."` and `none`, whose type alone says what is meant.
 
 The value is built only from literals, operators, array literals, enum variants
 without a payload, and other constants. A call, a constructor, an f-string, a `match` or

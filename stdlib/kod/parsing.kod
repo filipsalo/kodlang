@@ -5080,17 +5080,31 @@ type Parser = shared struct {
         self.advance()
         let name_span: ast.Span = self.here()
         let name: str = self.expect_identifier()
-        if not self.at(.Colon) {
-            self.record_error("error: a module-level constant needs a type: `let NAME: T = ...`", got: self.peek())
-            for not self.at(.EOL) and not self.at(.EOF) {
+        mut typ: int64 = -1
+        mut value: int64 = -1
+        if self.at(.Colon) {
+            self.advance()
+            typ = self.parse_type_expr()
+            self.expect(.Equal)
+            value = self.parse_expr()
+        } else {
+            // Without a type, the value must be one literal, which gives it.
+            let at = self.peek()
+            mut type_name = ""
+            if self.at(.Equal) {
                 self.advance()
+                value = self.parse_expr()
+                type_name = self.literal_type_name(value)
             }
-            return ast.Decl.Import(module_name: "", local_name: "", items: [])
+            if type_name == "" {
+                self.record_error("error: a module-level constant needs a type unless its value is a literal: `let NAME: T = ...`", got: at)
+                for not self.at(.EOL) and not self.at(.EOF) {
+                    self.advance()
+                }
+                return ast.Decl.Import(module_name: "", local_name: "", items: [])
+            }
+            typ = self.alloc_type(ast.TypeExpr.Named(name: type_name), span: self.expr_spans[value])
         }
-        self.advance()
-        let typ: int64 = self.parse_type_expr()
-        self.expect(.Equal)
-        let value: int64 = self.parse_expr()
         self.check_const_expr(value)
         let ret: int64 = self.alloc_stmt(ast.Stmt.Return(:value))
         let no_params: [ast.Param] = []
@@ -5101,6 +5115,32 @@ type Parser = shared struct {
         self.const_spans += [name_span]
         self.skip_newlines()
         return ast.Decl.Func(decl: id)
+    }
+
+    // The type of a constant whose value is `value` alone: an int64, float64, str or
+    // bool literal, or `-` before a number; else "".
+    func literal_type_name(self, anon value: int64) -> str {
+        match self.exprs[value] {
+            .IntLit(_v) -> return "int64"
+            .FloatLit(_t) -> return "float64"
+            .StrLit(_s) -> return "str"
+            .BoolLit(_b) -> return "bool"
+            // The parser writes `-x` as `0 - x`, its `0` spanning the `-`.
+            .Binary(lhs, op, rhs) -> {
+                let .Sub = op else { return "" }
+                let .IntLit(zero) = self.exprs[lhs] else { return "" }
+                let at = self.expr_spans[lhs].start
+                if zero != 0 or at >= len(self.source) or self.source[at] != '-' {
+                    return ""
+                }
+                match self.exprs[rhs] {
+                    .IntLit(_v) -> return "int64"
+                    .FloatLit(_t) -> return "float64"
+                    else return ""
+                }
+            }
+            else return ""
+        }
     }
 
     // `mut NAME: T = value` at the top level of a module. It becomes a function with no
