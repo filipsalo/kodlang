@@ -25,8 +25,12 @@ $ ./kod test arithmetic_test.kod
 ok   addition works
 ok   negative arithmetic
 
-2/2 passed
+2/2 passed in 2.10 ms, 3 assertions
 ```
+
+The summary counts the `assert`s that ran in test bodies, subtests' included, so
+a test that passes without checking anything (a loop over no cases) shows up as
+fewer than expected. An `assert` in a function a test calls isn't counted.
 
 ## `assert <expr>`
 
@@ -40,9 +44,9 @@ test "this one will fail" {
 ```
 
 ```
+  FAIL this one will fail
       foo_test.kod:3:5: assertion failed: n == 4
         n = 7
-  FAIL this one will fail
 ```
 
 When the expression is a comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`), each side is
@@ -57,10 +61,10 @@ test "distance" {
 ```
 
 ```
+  FAIL distance
       day2.kod:2:5: assertion failed: distance("roygbv") == expected
         distance("roygbv") = 14
         expected = 11
-  FAIL distance
 ```
 
 A side shows as an f-string shows it, and an optional as its value or `none`. When a
