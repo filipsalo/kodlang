@@ -106,7 +106,9 @@ The aggregate exit code is 0 if every test passed, non-zero otherwise.
 `kod test <path> --name NAME` runs only the tests named `NAME`, exactly; the
 others are left out of the output and the count. `NAME` can also be the
 name's string literal as the file writes it, quotes and escapes and all
-(`--name '"map lookup hits"'`), which is what Zed's ▶ beside a test passes.
+(`--name '"map lookup hits"'`), which is what Zed's ▶ beside a test passes,
+and for a subtest its parent's literal and its own with a `/` between them
+(`--name '"parse_int"/"-3"'`).
 When no test has that name, `kod test` says `no test named NAME` on stderr
 and exits 1. The test binary takes the name from the environment variable
 `KOD_TEST_NAME`, which `--name` sets.
