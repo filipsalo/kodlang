@@ -270,6 +270,19 @@ for c in "a中🌍".chars() {
 "中".code_points()           // [20013]
 ```
 
+The other way, `n.char()` is the character with the code point `n`, as a `str`
+of its UTF-8 bytes, so a byte from `s[i]` prints as a letter:
+
+<!-- kod: let s = "rgb" -->
+```kod
+print(s[1].char())           // g
+assert 'v'.char() == "v"
+assert 20013.char() == "中"
+```
+
+It panics for a number that isn't a code point: below 0, above `0x10FFFF`, or
+one of the surrogates `0xD800`–`0xDFFF`, which UTF-8 can't hold.
+
 Bytes that aren't valid UTF-8 come out one per element, as `code_points()`
 decodes them.
 
