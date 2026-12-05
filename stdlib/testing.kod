@@ -5,7 +5,9 @@
 // end_sub() }`; the program's `_main` calls `summary` last and exits with what
 // it returns. See docs/testing.md.
 //
-// The result lines go to stdout and the failure detail to stderr. Stdout is
+// The result lines go to stdout and the failure detail to stderr. A test's
+// process writes its stderr to a file, which its parent prints after the
+// test's result line, so the detail is under the test it belongs to. Stdout is
 // block-buffered when it is a pipe or a log and stderr is not, so stdout is
 // flushed after every line of the report and before any detail: the two
 // streams then keep their order when they end up in one place (and what a
@@ -40,6 +42,16 @@ mut _start_ns: int64 = -1
 mut _case_start_ns: int64 = -1
 // What this test's child said its body took (_child_took).
 mut _case_took_ns: int64 = -1
+// What this test's child wrote to stderr, and why it failed when it didn't
+// say: printed under its result line.
+mut _case_detail: str = ""
+// A copy of the program's own stderr, -1 before the first test: details go
+// there, not to the stderr of the process printing them, which a parent test
+// may be holding.
+mut _detail_fd: int64 = -1
+mut _captures: int64 = 0
+// Whether this process's stderr is held for its parent, which indents it.
+mut _captured: bool = false
 mut _group_seen: bool = false
 // -1 until `_colour` has looked, then 0 or 1.
 mut _colour_known: int64 = -1
@@ -131,7 +143,34 @@ func reset() -> none {
     }
     _case_start_ns = now
     _case_took_ns = -1
+    _case_detail = ""
     _failed = false
+}
+
+// A new file for a test's child to hold its stderr in.
+func _capture_path() -> str {
+    if _detail_fd < 0 {
+        _detail_fd = unsafe.c_int(libc.dup(2))
+    }
+    _captures += 1
+    return f"{_tmp_dir()}/kod-test-{libc.getpid()}-{_captures}.err"
+}
+
+// In a test's child: stderr goes to `path` from here on.
+func _capture_into(anon path: str) -> none {
+    _redirect(path, to: 2, write: true)
+    _captured = true
+}
+
+// What a test's child wrote to `path`, then `why` it failed if it didn't say;
+// the file is removed.
+func _held(anon path: str, why: str) -> str {
+    mut text = io.read_file(path)? or ""
+    let _gone = libc.unlink(unsafe.c_str(path))
+    if len(why) > 0 {
+        text += why + "\n"
+    }
+    return text
 }
 
 // Called before each test, which runs in a child process so that a panic or a
@@ -149,16 +188,20 @@ func begin_case(anon name: str) -> bool {
     reset()
     io.flush_stdout()
     _set_count(_TOOK, -1)
+    let path = _capture_path()
     let pid = unsafe.c_int(libc.fork())
     if pid <= 0 {
         _in_child = pid == 0
+        if _in_child {
+            _capture_into(path)
+        }
         _case_start_ns = time.monotonic_ns()
         return true
     }
-    if _child_failed(pid) {
-        _failed = true
-    }
+    let (failed, why) = _child_failed(pid)
+    _failed = failed
     _case_took_ns = _child_took()
+    _case_detail = _held(path, :why)
     return false
 }
 
@@ -171,24 +214,22 @@ func _child_took() -> int64 {
     return took
 }
 
-// Waits for a test's child, and says whether the test failed; why, unless the
-// child said so itself.
-func _child_failed(anon pid: int64) -> bool {
+// Waits for a test's child, and says whether the test failed, and why when the
+// child didn't say so itself.
+func _child_failed(anon pid: int64) -> (bool, str) {
     mut status = -1
     if process.wait_status(pid, name: "test", hang: true) is int64(got) {
         status = got
     }
     let sig = status & 127
     if status < 0 {
-        fail("the test's process could not be waited for")
-        return true
+        return (true, "the test's process could not be waited for")
     }
     if sig != 0 {
-        fail(f"killed by {process.signal_name(sig)}")
-        return true
+        return (true, f"killed by {process.signal_name(sig)}")
     }
-    // 2 from end_case: its failures are printed; else it panicked, and said so.
-    return ((status >> 8) & 255) != 0
+    // 2 from end_case: its failures are written; else it panicked, and said so.
+    return (((status >> 8) & 255) != 0, "")
 }
 
 // Where a subtest is (docs/testing.md#subtests), in its parent's process:
@@ -203,24 +244,26 @@ func begin_sub(anon name: str) -> bool {
     let start = time.monotonic_ns()
     io.flush_stdout()
     _set_count(_TOOK, -1)
+    let path = _capture_path()
     let pid = unsafe.c_int(libc.fork())
     if pid == 0 {
         _in_child = true
         _path = full
         _failed = false
+        _capture_into(path)
         _case_start_ns = time.monotonic_ns()
         return true
     }
-    // fail() marks this test failed too, as a subtest that fails does.
-    let saved = _failed
+    // A subtest that fails fails this test too.
     mut failed = true
-    if pid < 0 {
-        fail("the subtest's process could not be started")
-    } else {
-        failed = _child_failed(pid)
+    mut detail = "the subtest's process could not be started\n"
+    if pid >= 0 {
+        let (child_failed, why) = _child_failed(pid)
+        failed = child_failed
+        detail = _held(path, :why)
     }
-    _failed = saved or failed
-    _print_result(full, :failed, :start, took: _child_took())
+    _failed = _failed or failed
+    _print_result(full, :failed, :start, took: _child_took(), :detail)
     return false
 }
 
@@ -262,14 +305,7 @@ mut _runs: int64 = 0
 // files, not pipes, so it can write any amount without waiting for this side.
 func run(anon body: func() -> none, stdin: str = "") -> Ran {
     _runs += 1
-    mut dir = "/tmp"
-    if env_text("TMPDIR") is str(t) and len(t) > 0 {
-        dir = t
-        if dir.ends_with("/") {
-            dir = dir[0..len(dir) - 1]
-        }
-    }
-    let base = f"{dir}/kod-run-{libc.getpid()}-{_runs}"
+    let base = f"{_tmp_dir()}/kod-run-{libc.getpid()}-{_runs}"
     let in_path = base + ".in"
     let out_path = base + ".out"
     let err_path = base + ".err"
@@ -286,6 +322,7 @@ func run(anon body: func() -> none, stdin: str = "") -> Ran {
         _redirect(err_path, to: 2, write: true)
         _failed = false
         _in_child = false
+        _captured = false
         body()
         io.flush_stdout()
         mut code = 0
@@ -330,6 +367,17 @@ func _redirect(anon path: str, to: int64, write: bool) -> none {
     let _closed = libc.close(fd)
 }
 
+// $TMPDIR without a trailing `/`, else /tmp.
+func _tmp_dir() -> str {
+    if env_text("TMPDIR") is str(t) and len(t) > 0 {
+        if t.ends_with("/") {
+            return t[0..len(t) - 1]
+        }
+        return t
+    }
+    return "/tmp"
+}
+
 func env_text(anon name: str) -> str? {
     let value = libc.getenv(unsafe.c_str(name))
     if value == 0 {
@@ -343,9 +391,47 @@ func env_text(anon name: str) -> str? {
 func fail(anon msg: str) -> none {
     _failed = true
     io.flush_stdout()
-    // Two spaces for the group, four more so the message belongs to the test,
-    // on every line of it.
-    io.write_stderr(f"      {msg.replace("\n", to: "\n      ")}\n")
+    if _captured {
+        // The parent indents it, under the test's result line.
+        io.write_stderr(msg + "\n")
+        return
+    }
+    io.write_stderr(_indented(msg + "\n"))
+}
+
+// Every line of `text` indented by two spaces for the group and four more, so
+// it belongs to the test above it.
+func _indented(anon text: str) -> str {
+    mut out = ""
+    for line in text.lines() {
+        if len(line) > 0 {
+            out += "      " + line
+        }
+        out += "\n"
+    }
+    return out
+}
+
+// `text` on the program's own stderr, indented under the result line just
+// printed.
+func _write_detail(anon text: str) -> none {
+    if len(text) == 0 {
+        return
+    }
+    let shown = _indented(text)
+    if _detail_fd < 0 {
+        io.write_stderr(shown)
+        return
+    }
+    let at = unsafe.c_str(shown)
+    mut done = 0
+    for done < len(shown) {
+        let n = libc.write(_detail_fd, at + done, len(shown) - done)
+        if n <= 0 {
+            return
+        }
+        done += n
+    }
 }
 
 // Called after each test: prints its `ok` or `FAIL` line with how long it took.
@@ -353,12 +439,12 @@ func report(anon name: str) -> none {
     if _skipped {
         return
     }
-    _print_result(name, failed: _failed, start: _case_start_ns, took: _case_took_ns)
+    _print_result(name, failed: _failed, start: _case_start_ns, took: _case_took_ns, detail: _case_detail)
 }
 
 // A test's `ok` or `FAIL` line, counted, with `took` as its time, or the time
-// since `start` when that is -1.
-func _print_result(anon name: str, failed: bool, start: int64, took: int64) -> none {
+// since `start` when that is -1; then `detail` under it.
+func _print_result(anon name: str, failed: bool, start: int64, took: int64, detail: str = "") -> none {
     _set_count(_TOTAL, _count(_TOTAL) + 1)
     mut status = "ok  "
     if failed {
@@ -380,6 +466,7 @@ func _print_result(anon name: str, failed: bool, start: int64, took: int64) -> n
     }
     io.write_stdout(f"  {status} {name} {shown}\n")
     io.flush_stdout()
+    _write_detail(detail)
 }
 
 // Prints how many tests passed and returns the exit status: 1 if any failed.

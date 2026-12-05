@@ -153,8 +153,8 @@ test "parse_int" {
 ## Each test in a process of its own
 
 Each test runs in a child process of the test binary, made with `fork` just
-before it, so a test that panics or crashes fails alone: its panic message (and
-backtrace) or the signal that killed it is printed under it, it reports `FAIL`,
+before it, so a test that panics or crashes fails alone: it reports `FAIL`, its
+panic message (and backtrace) or the signal that killed it is printed under that,
 and the tests after it run as usual. A test starts from the state the program
 had before the first test, not where the test before it left it: what one test
 stores in a module-level variable, the next one doesn't see.
@@ -162,12 +162,12 @@ stores in a module-level variable, the next one doesn't see.
 ```
 stdlib/foo_test.kod
   ok   one (3.42 μs)
-panic: index 5 out of bounds for array of length 1
-backtrace:
-  #0  test "boom" (stdlib/foo_test.kod:7)
   FAIL boom (1.35 ms)
-      killed by SIGSEGV
+      panic: index 5 out of bounds for array of length 1
+      backtrace:
+        #0  test "boom" (stdlib/foo_test.kod:7)
   FAIL bad pointer (985 μs)
+      killed by SIGSEGV
   ok   three (12.5 μs)
 ```
 
@@ -222,7 +222,7 @@ to files rather than pipes, so it can write any amount.
 
 ## Output
 
-`kod test` replaces itself with the test binary, so the output appears as the tests run, and the exit code is the binary's. The reporter flushes stdout around every `ok`/`FAIL` line and the file header, and before a failure's detail goes to stderr, so the lines stay in order when stdout and stderr are the same pipe or log. What a test prints with `print` is flushed with them, so it comes out before that test's result line. A panic (an index out of bounds, a failed `must`) flushes stdout before its message too.
+`kod test` replaces itself with the test binary, so the output appears as the tests run, and the exit code is the binary's. The reporter flushes stdout around every `ok`/`FAIL` line and the file header, and before a failure's detail goes to stderr, so the lines stay in order when stdout and stderr are the same pipe or log. What a test prints with `print` is flushed with them, so it comes out before that test's result line. What it writes to stderr (a failed `assert`, `fail`, a panic's message and backtrace, anything else) is held until it ends and comes after its result line, indented under it, so each failure's detail is under the test it belongs to.
 
 When stdout is a terminal, `ok` is green, `FAIL` red, and the time each test took
 dim; the summary line is green when all passed and red when any failed. The same
