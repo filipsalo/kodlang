@@ -255,7 +255,9 @@ Negative indices count from the end:
 let last: int64 = s[-1]
 ```
 
-The index must be an `int64`, so `s["a"]` is an error.
+The index must be an `int64`, so `s["a"]` is an error. One past either end panics, naming
+the string as such: `index 5 out of bounds for str of length 5` (and `for bytes` for a
+`bytes`).
 
 Strings are immutable, so assigning to an element (`s[0] = 'H'`) is an
 error. `for … in` over a `str` gives its bytes, as `s[i]` does. For text, use

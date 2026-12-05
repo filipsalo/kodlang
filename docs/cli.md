@@ -55,6 +55,9 @@ the caret under the column in red. Set `NO_COLOR` to any non-empty value, or
 
 `kod` replaces itself with the program (`execvp`), so the program has your terminal. Its stdin, stdout and stderr are yours, its output appears as it is written, and its exit status, or the signal that killed it, is what your shell sees. (stdout is block-buffered when it is not a terminal; call `io.flush_stdout()` where the order of the two streams matters; a panic flushes it before its message.) If the program cannot be executed, `kod` says so and exits 127.
 
+A file without `func main` is an error, `day4.kod: error: no `main` function to run`,
+which points to `kod test` when the file has tests.
+
 ### `kod test <path> [--name NAME]`
 
 Run `test "..." { ... }` blocks. Path can be a file or a directory.

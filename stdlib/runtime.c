@@ -765,11 +765,21 @@ int64_t _inspect_symtab_end(void) {
 // Called by the codegen's array-indexing bounds check on a miss.
 // Negative indices are already normalised (idx += len) before this
 // runs, so any out-of-range value here is genuinely out of bounds.
-void kod_index_oob(int64_t idx, int64_t len) {
+// `what` is what was indexed, as the message names it.
+static void index_oob(const char *what, int64_t idx, int64_t len, void *frame) {
     char msg[96];
-    int n = snprintf(msg, sizeof msg, "index %lld out of bounds for array of length %lld",
-                     (long long)idx, (long long)len);
-    kod_panic_text(msg, (size_t)n, 0, __builtin_frame_address(0));
+    int n = snprintf(msg, sizeof msg, "index %lld out of bounds for %s of length %lld",
+                     (long long)idx, what, (long long)len);
+    kod_panic_text(msg, (size_t)n, 0, frame);
+}
+void kod_index_oob(int64_t idx, int64_t len) {
+    index_oob("array", idx, len, __builtin_frame_address(0));
+}
+void kod_str_index_oob(int64_t idx, int64_t len) {
+    index_oob("str", idx, len, __builtin_frame_address(0));
+}
+void kod_bytes_index_oob(int64_t idx, int64_t len) {
+    index_oob("bytes", idx, len, __builtin_frame_address(0));
 }
 
 void kod_div_zero(void) {
@@ -1087,8 +1097,8 @@ KodStr *kod_bytes_to_str(void *b) { rc_retain_c(b); return (KodStr *)b; }
 // a bounds check and one load. Out of range panics with the first missing
 // byte's index, as the compiled check does.
 int64_t kod_bytes_le64(KodStr *b, int64_t at) {
-    if (at < 0 || at >= b->len) kod_index_oob(at, b->len);
-    if (b->len - at < 8) kod_index_oob(b->len, b->len);
+    if (at < 0 || at >= b->len) kod_bytes_index_oob(at, b->len);
+    if (b->len - at < 8) kod_bytes_index_oob(b->len, b->len);
     uint64_t v;
     memcpy(&v, b->buf + at, 8);
     return (int64_t)v;
