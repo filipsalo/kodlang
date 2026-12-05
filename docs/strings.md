@@ -173,6 +173,17 @@ Both operands of `+` must be `str`; nothing else is converted, so
 `"n = " + 5` is an error. Convert with `str(...)` or use an f-string:
 `"n = " + str(n)` or `f"n = {n}"`. `bytes` concatenate only with `bytes`.
 
+`*` with an `int64` repeats a string, as it does [an array](arrays.md#repetition),
+and is `s.repeat(n)` written shorter:
+
+```kod
+assert "ab" * 3 == "ababab"
+assert "-" * 0 == ""
+print("=" * 40)
+```
+
+The count comes second, and zero or less gives `""`.
+
 ## Multi-line strings
 
 Triple-quoted strings span multiple lines:
