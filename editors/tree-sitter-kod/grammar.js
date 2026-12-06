@@ -720,8 +720,17 @@ module.exports = grammar({
 
     _expression_list: ($) => commas($._expression, $._expression_list),
 
-    // `["a": 1, "b": 2]`, or `[:]` for an empty map.
-    map_literal: ($) => seq("[", choice(":", $._map_entries), "]"),
+    // `["a": 1, "b": 2]`, `[:]` for an empty map, or a comprehension
+    // `[w: len(w) for w in words]`.
+    map_literal: ($) =>
+      seq("[", choice(":", $._map_entries, $._map_comprehension), "]"),
+
+    _map_comprehension: ($) =>
+      seq(
+        field("element", $.map_entry),
+        $.comprehension_for,
+        repeat(choice($.comprehension_for, $.comprehension_if)),
+      ),
 
     _map_entries: ($) => commas($.map_entry, $._map_entries),
 
