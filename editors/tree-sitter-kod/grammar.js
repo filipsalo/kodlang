@@ -285,6 +285,7 @@ module.exports = grammar({
         $.named_type,
         $.generic_type,
         $.array_type,
+        $.map_type,
         $.optional_type,
         $.function_type,
         $.tuple_type,
@@ -296,6 +297,7 @@ module.exports = grammar({
         $.named_type,
         $.generic_type,
         $.array_type,
+        $.map_type,
         $.tuple_type,
         $.parenthesized_type,
       ),
@@ -305,6 +307,10 @@ module.exports = grammar({
       choice(seq($.identifier, optional(seq(".", $.identifier))), "none"),
 
     array_type: ($) => seq("[", $._type, "]"),
+
+    // `[K: V]`, the type `Map[K, V]`.
+    map_type: ($) =>
+      seq("[", field("key", $._type), ":", field("value", $._type), "]"),
 
     generic_type: ($) =>
       seq(
@@ -532,6 +538,7 @@ module.exports = grammar({
         $.operator_function,
         $.tuple_expression,
         $.array_literal,
+        $.map_literal,
         $.implicit_variant,
         $.integer_literal,
         $.float_literal,
@@ -712,6 +719,14 @@ module.exports = grammar({
       ),
 
     _expression_list: ($) => commas($._expression, $._expression_list),
+
+    // `["a": 1, "b": 2]`, or `[:]` for an empty map.
+    map_literal: ($) => seq("[", choice(":", $._map_entries), "]"),
+
+    _map_entries: ($) => commas($.map_entry, $._map_entries),
+
+    map_entry: ($) =>
+      seq(field("key", $._expression), ":", field("value", $._expression)),
 
     _comprehension: ($) =>
       seq(
