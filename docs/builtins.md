@@ -239,6 +239,20 @@ print(seen | Set([9]))              // {1, 2, 3, 9}
 
 `for x in s` goes over the elements in the order they were first added.
 
+An array literal where a `Set` is expected is one: for a parameter, a field,
+a `let` or `mut` with a written type, an assignment, a `return` or a
+`default:`, `[1, 2]` is `Set([1, 2])` and `[]` an empty set of the type
+expected.
+
+<!-- kod: func shared(a: Set[str], b: Set[str]) -> Set[str] { return a & b } -->
+```kod
+mut seen: Set[int64] = [0]
+seen = []
+let common = shared(a: ["x", "y"], b: ["y"])
+mut links = Map[str, Set[str]]()
+links["a", default: []].add("b")
+```
+
 ## Indexing a struct
 
 `m[k]` calls the struct's `op_index` and `m[k] = v` its `op_index_set`,
@@ -274,7 +288,7 @@ the same with `default:`, changes the value where the struct keeps it: `m`,
 made to it, and `op_index_set` puts it back. Since nothing else holds the
 value meanwhile, appending to an array in a map doesn't copy it. A method that
 takes `mut self`, called on an entry with `default:` (or on a place in one), is
-a change the same way, so `neighbours[a, default: Set[int64]()].add(b)` adds to
+a change the same way, so `neighbours[a, default: []].add(b)` adds to
 the set in the map, making it first if `a` has none; the method's arguments are
 evaluated before the value is taken out, and what it returns is the call's
 value. Without

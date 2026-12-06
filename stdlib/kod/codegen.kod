@@ -2018,6 +2018,8 @@ type Codegen = shared struct {
     // A function literal's types as worked out from where it goes, by
     // `path:decl_id`: a `func(...) -> R` with unknowns for what isn't yet.
     lit_kinds: Map[str, TypeKind] = Map[str, TypeKind]()
+    // Array literals that are sets, by `path:expr`: the `Set` instance each is.
+    set_lits: Map[str, int64] = Map[str, int64]()
     spawn_group_off: int64 = 0
     // The generic instance whose method bodies are being compiled, or -1.
     body_instance: int64 = -1
@@ -9171,7 +9173,7 @@ type Codegen = shared struct {
     func lacks_own_type(self, anon expr_id: int64) -> bool {
         match self.p.exprs[expr_id] {
             .NoneLit -> return true
-            .ArrayLit(elements) -> return len(elements) == 0 or self.lacks_own_type(elements[0])
+            .ArrayLit(elements) -> return self.set_lit(expr_id) < 0 and (len(elements) == 0 or self.lacks_own_type(elements[0]))
             .Call(_callee, _args) -> {
                 for e in self.p.tuple_elements(expr_id) {
                     if self.lacks_own_type(e) {
@@ -9306,6 +9308,10 @@ type Codegen = shared struct {
         self.p = saved_p
         if kind is .KStruct(idx, _type_args) and struct_idx >= 0 and self.structs[idx].template_idx == struct_idx {
             return self.structs[idx].template_args
+        }
+        // An array literal given for a `Set[T]` is one of its elements.
+        if kind.is_array() and struct_idx >= 0 and self.hashed_arg_noun(struct_idx) == "element" {
+            return [kind.array_elem()]
         }
         if kind is .KEnum(idx) and enum_idx >= 0 and self.enums[idx].template_idx == enum_idx {
             return self.enums[idx].template_args
@@ -12853,7 +12859,13 @@ type Codegen = shared struct {
                 self.report_unchecked_mut_args(args)
                 return self.rc_call_result(expr_id, :callee, :val)
             }
-            .ArrayLit(elements) -> return self.compile_array_lit(elements)
+            .ArrayLit(elements) -> {
+                let set_idx = self.set_lit(expr_id)
+                if set_idx >= 0 {
+                    return self.compile_set_lit(expr_id, :set_idx)
+                }
+                return self.compile_array_lit(elements)
+            }
             .MatchExpr(subject, arms) -> return self.compile_match_expr(arms, subject_id: subject)
             .Slice(s, lo, hi) -> return self.compile_slice(s_id: s, lo_id: lo, hi_id: hi)
             .Try(inner) -> return self.compile_try(inner)
@@ -16632,6 +16644,15 @@ type Codegen = shared struct {
     // says of the types it leaves out, and works out its return type from its body
     // when that says nothing of it.
     func adopt_lit(self, anon expr_id: int64, expected: TypeKind) -> none {
+        if self.p.exprs[expr_id] is .ArrayLit(elements) {
+            if expected.is_array() {
+                for e in elements {
+                    self.adopt_lit(e, expected: expected.array_elem())
+                }
+            }
+            self.adopt_set_lit(expr_id, :expected)
+            return
+        }
         let .FuncLit(decl_id) = self.p.exprs[expr_id] else { return }
         let fd = self.p.func_decls[decl_id]
         if not self.lit_infers(fd) {
@@ -16656,6 +16677,34 @@ type Codegen = shared struct {
         }
         self.set_lit_parts(decl_id, params: new_params, ret: new_ret)
         self.settle_lit_return(decl_id)
+    }
+
+    // An array literal where a `Set` is expected is that set.
+    func adopt_set_lit(self, anon expr_id: int64, expected: TypeKind) -> none {
+        mut target = expected
+        if expected is .KOptional(inner) {
+            target = inner
+        }
+        let .KStruct(idx, _args) = target else { return }
+        let template = self.structs[idx].template_idx
+        if template >= 0 and self.hashed_arg_noun(template) == "element" {
+            self.set_lits[f"{self.p.path}:{expr_id}"] = idx
+        }
+    }
+
+    // The `Set` instance array literal `expr_id` is, or -1 when it's an array.
+    func set_lit(self, anon expr_id: int64) -> int64 {
+        return self.set_lits.get(f"{self.p.path}:{expr_id}")? or -1
+    }
+
+    // Builds the set array literal `expr_id` is, with its `init`.
+    func compile_set_lit(self, anon expr_id: int64, set_idx: int64) -> Val {
+        let key = f"{self.p.path}:{expr_id}"
+        self.set_lits.remove(key)
+        let init_idx = must self.structs[set_idx].method_idx.get("init")
+        let val = self.compile_init_call([ast.CallArg(label: "", label_span: self.p.expr_spans[expr_id], value: expr_id)], struct_idx: set_idx, :init_idx, span: self.p.expr_spans[expr_id])
+        self.set_lits[key] = set_idx
+        return self.rc_temp_val(val, kind: .KStruct(idx: set_idx, type_args: []))
     }
 
     // Works out the return type of literal `decl_id` from its body, once its
@@ -19152,6 +19201,10 @@ type Codegen = shared struct {
                 return .KUnknown
             }
             .ArrayLit(elements) -> {
+                let set_idx = self.set_lit(expr_id)
+                if set_idx >= 0 {
+                    return .KStruct(idx: set_idx, type_args: [])
+                }
                 // Peek at the first element so `for x in [s]` knows the
                 // element type — otherwise the foreach falls back to
                 // KInt64 and `x.field` reads from offset 0.
@@ -20156,7 +20209,7 @@ type Codegen = shared struct {
     func is_untyped_literal(self, anon value_id: int64) -> bool {
         match self.p.exprs[value_id] {
             .NoneLit -> return true
-            .ArrayLit(elements) -> return len(elements) == 0
+            .ArrayLit(elements) -> return len(elements) == 0 and self.set_lit(value_id) < 0
             else return false
         }
     }
@@ -22229,7 +22282,7 @@ type Codegen = shared struct {
     }
 
     func compile_assign(self, lhs_id: int64, rhs_id: int64) -> none {
-        if self.lit_needs_context(rhs_id) {
+        if self.lit_needs_context(rhs_id) or self.p.exprs[rhs_id] is .ArrayLit(_elements) {
             self.adopt_lit(rhs_id, expected: self.infer_kind(lhs_id))
         }
         if self.var_signature(lhs_id) is Some(sig) {
@@ -22517,6 +22570,12 @@ type Codegen = shared struct {
     // case-by-case wiring. A receiver or index with effects is computed
     // once beforehand, so the load and the store share it.
     func compile_plus_assign(self, lhs_id: int64, rhs_id: int64) -> none {
+        if self.p.exprs[rhs_id] is .ArrayLit(_elements) {
+            let lhs_kind = self.infer_kind(lhs_id)
+            if lhs_kind.is_array() {
+                self.adopt_lit(rhs_id, expected: lhs_kind)
+            }
+        }
         let target = self.stash_store_target(lhs_id, value: rhs_id)
         if self.infer_kind(target).is_array() and self.appends_at_place(target) {
             self.compile_append(target, :rhs_id)
@@ -22808,6 +22867,7 @@ type Codegen = shared struct {
         let value_kind = self.infer_kind(take)
         mut take_call = take
         if parts[2] != 0 {
+            self.adopt_lit(parts[2], expected: value_kind)
             let fallback = self.stash_operand_as(parts[2], kind: value_kind)
             take_call = self.method_call_on(recv, method: "op_index_take_or", args: [key, fallback], labels: ["", "default"], :span)
         }
