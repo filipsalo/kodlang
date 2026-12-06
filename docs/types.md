@@ -382,10 +382,7 @@ substring `x`, and anything else what `c.contains(x)` gives, so a
 `in` binds like the comparisons, and doesn't chain with them, so
 `not x in c` is `not (x in c)`:
 
-<!-- kod:
-import "sets" { Set }
-let seen = Set(["b", "c"])
--->
+<!-- kod: let seen = Set(["b", "c"]) -->
 ```kod
 assert 2 in [1, 2, 3]
 assert "ell" in "hello"

@@ -184,7 +184,7 @@ for name, age in ages {
 }
 ```
 
-A `Set` from the `sets` module is iterated the same way, `for x in s`, over its
+A `Set` is iterated the same way, `for x in s`, over its
 elements in the order they were first added.
 
 Arrays, `str`, `bytes`, `Map`, `Set` and `a..b` can be iterated, and so can a

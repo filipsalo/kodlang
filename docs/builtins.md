@@ -153,7 +153,7 @@ A map is a value, like an array: `let n = m` gives `n` the map as it is, and
 need a map that may be changed, a `mut` binding, a field, or a `mut`
 parameter, and a function that fills a caller's map takes it as a
 [`mut` parameter](functions.md#mut-parameters). Nothing is copied until a
-map another holder still has is changed. `Set[T]` (in `sets`) is a value the
+map another holder still has is changed. A [`Set[T]`](#sett) is a value the
 same way.
 
 ```kod
@@ -208,8 +208,36 @@ a generic type's method names the instance whose `T` is the bad key
 method, such as a `Map[Pt, int64]` written out in `Box[Pt]`, ends with the
 instance it's compiled for, as other errors there do
 (`` (in `Box[Pt]`) ``). The same holds for the element type of a
-`Set[T]` from the `sets` module, which shows as its elements in braces,
-`{a, b}`, in the order they were first added.
+`Set[T]`.
+
+## `Set[T]`
+
+A built-in generic: a hash set, a `Map[T, bool]` underneath, so its elements
+keep the order they were first added in, and the element type must be one a
+`Map` key may be.
+
+```kod
+mut seen = Set([1, 2])
+seen.add(3)
+assert 2 in seen and len(seen) == 3
+let both = seen & Set([3, 4])       // {3}
+print(seen | Set([9]))              // {1, 2, 3, 9}
+```
+
+| Method | Description |
+|--------|-------------|
+| `Set[T]()`, `Set(xs)` | An empty set, or one of the elements of the array `xs`, once each, in order. |
+| `add(x)`, `add_all(xs)` | Add `x`, or each element of `xs`. |
+| `contains(x) -> bool` | Whether `x` is in the set; `x in s` is the same. |
+| `remove(x) -> bool` | Take `x` out, giving whether it was in. |
+| `a.union(b)`, `a \| b` | The elements of either, `a`'s first, in a new set. |
+| `a.intersection(b)`, `a & b` | The elements of `a` that are also in `b`. |
+| `a.difference(b)`, `a - b` | The elements of `a` that aren't in `b`. |
+| `values() -> [T]` | The elements, in order, as a new array. |
+| `len(s)` | How many elements the set holds. |
+| `f"{s}"`, `str(s)`, `print(s)` | The elements in order in braces, `{a, b}`. |
+
+`for x in s` goes over the elements in the order they were first added.
 
 ## Indexing a struct
 
