@@ -12884,7 +12884,13 @@ type Codegen = shared struct {
                 }
                 return self.compile_array_lit(elements)
             }
-            .MatchExpr(subject, arms) -> return self.compile_match_expr(arms, subject_id: subject)
+            .MatchExpr(subject, arms) -> {
+                let set_idx = self.set_lit(expr_id)
+                if set_idx >= 0 {
+                    return self.compile_set_lit(expr_id, :set_idx)
+                }
+                return self.compile_match_expr(arms, subject_id: subject)
+            }
             .Slice(s, lo, hi) -> return self.compile_slice(s_id: s, lo_id: lo, hi_id: hi)
             .Try(inner) -> return self.compile_try(inner)
             .Must(inner) -> return self.compile_must(inner)
@@ -16666,6 +16672,10 @@ type Codegen = shared struct {
             self.adopt_map_lit(expr_id, :expected)
             return
         }
+        if self.is_comprehension(expr_id) {
+            self.adopt_set_lit(expr_id, :expected)
+            return
+        }
         if self.p.exprs[expr_id] is .ArrayLit(elements) {
             if expected.is_array() {
                 for e in elements {
@@ -16729,6 +16739,16 @@ type Codegen = shared struct {
         let .KStruct(idx, _type_args) = kind else { return false }
         let template = self.structs[idx].template_idx
         return template >= 0 and self.hashed_arg_noun(template) == "key"
+    }
+
+    // Whether `expr_id` is an array's comprehension, `[x for x in xs]`.
+    func is_comprehension(self, anon expr_id: int64) -> bool {
+        let .MatchExpr(_subject, arms) = self.p.exprs[expr_id] else { return false }
+        if len(arms) == 0 or not self.p.match_expr_arms[arms[0]].is_comp {
+            return false
+        }
+        let arm = self.p.match_expr_arms[arms[0]]
+        return self.p.stmts[arm.pre[0]] is .Let(_name, _typ, value, _mutable) and self.p.exprs[value] is .Ident(acc) and acc.starts_with("$acc")
     }
 
     // Whether `expr_id` is a map literal, `[k: v, ...]` or `[:]`.
@@ -19494,7 +19514,13 @@ type Codegen = shared struct {
                 return .KUnknown
             }
             .Chain(_exprs, _ops) -> return .KBool
-            .MatchExpr(subject, arms) -> return self.match_expr_kind(arms, subject_kind: self.infer_kind(subject))
+            .MatchExpr(subject, arms) -> {
+                let set_idx = self.set_lit(expr_id)
+                if set_idx >= 0 {
+                    return .KStruct(idx: set_idx, type_args: [])
+                }
+                return self.match_expr_kind(arms, subject_kind: self.infer_kind(subject))
+            }
             .Binary(lhs, op, rhs) -> {
                 match op {
                     .Dot -> {
@@ -20556,7 +20582,7 @@ type Codegen = shared struct {
             self.check_value_kind(rhs, :expected)
             return
         }
-        if self.p.exprs[value_id] is .MatchExpr(subject, arms) {
+        if self.p.exprs[value_id] is .MatchExpr(subject, arms) and self.set_lit(value_id) < 0 {
             let subject_kind = self.infer_kind(subject)
             for arm_id in arms {
                 let arm = self.p.match_expr_arms[arm_id]
@@ -20728,7 +20754,7 @@ type Codegen = shared struct {
                 return self.load(self.fn_value(self.func_insts[idx].label))
             }
         }
-        if self.p.exprs[value_id] is .MatchExpr(subject, arms) {
+        if self.p.exprs[value_id] is .MatchExpr(subject, arms) and self.set_lit(value_id) < 0 {
             let val = self.compile_match_expr_for(arms, subject_id: subject, :expected, ok_wrap: false)
             return self.load(val)
         }
@@ -22432,7 +22458,7 @@ type Codegen = shared struct {
     }
 
     func compile_assign(self, lhs_id: int64, rhs_id: int64) -> none {
-        if self.lit_needs_context(rhs_id) or self.p.exprs[rhs_id] is .ArrayLit(_elements) or self.is_map_lit(rhs_id) {
+        if self.lit_needs_context(rhs_id) or self.p.exprs[rhs_id] is .ArrayLit(_elements) or self.is_map_lit(rhs_id) or self.is_comprehension(rhs_id) {
             self.adopt_lit(rhs_id, expected: self.infer_kind(lhs_id))
         }
         if self.var_signature(lhs_id) is Some(sig) {
@@ -23372,7 +23398,7 @@ type Codegen = shared struct {
             self.emit_ret_jump()
             return
         }
-        if self.p.exprs[value_id] is .MatchExpr(subject, arms) {
+        if self.p.exprs[value_id] is .MatchExpr(subject, arms) and self.set_lit(value_id) < 0 {
             let is_result = self.is_result_kind(self.return_kind)
             if not is_result {
                 self.check_optional_return(value_id)

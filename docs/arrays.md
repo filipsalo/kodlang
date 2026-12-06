@@ -221,7 +221,8 @@ let table = [
 The names are the comprehension's own. `elem` is worked out after the `for`s and `if`s, in
 their order, as if it were appended in the loops' body, and what it is converts to the type
 the array goes to: `let ids: [int64?] = [i for i in 0..3]`. Where the array goes nowhere that
-says its type, it's an array of `elem`'s.
+says its type, it's an array of `elem`'s. Where a [`Set`](builtins.md#sett) is expected it
+makes that set instead, each element once.
 
 `[key: value for x in xs]` makes a map the same way, setting `key` to `value` each time
 round, so a later value for a key replaces an earlier one and the key keeps its first place:

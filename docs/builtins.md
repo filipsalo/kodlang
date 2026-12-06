@@ -252,7 +252,7 @@ print(seen | Set([9]))              // {1, 2, 3, 9}
 An array literal where a `Set` is expected is one: for a parameter, a field,
 a `let` or `mut` with a written type, an assignment, a `return` or a
 `default:`, `[1, 2]` is `Set([1, 2])` and `[]` an empty set of the type
-expected.
+expected. A comprehension there is one too: `let sizes: Set[int64] = [len(w) for w in words]`.
 
 <!-- kod: func shared(a: Set[str], b: Set[str]) -> Set[str] { return a & b } -->
 ```kod
