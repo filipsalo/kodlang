@@ -327,6 +327,7 @@ that doesn't take the one a method uses is an error (see
 | `xs.count(x)` | how many elements are `==` to `x` |
 | `xs.index_of(x)` | where the first element `==` to `x` is; an `int64?`, `none` when none is |
 | `xs.min()`, `xs.max()` | the first of the smallest, or largest, elements by `<`; a `T?`, `none` when there are none |
+| `xs.min(key: f)`, `xs.max(key: f)` | the same, comparing `f(x)` instead of `x`, with `f` called once per element: `words.min(key: func(w: str) -> int64 { return len(w) })` is the first shortest word |
 | `xs.reversed()` | the elements, last first, in a new array |
 | `xs.reduce(start: a, with: f)` | `f(...f(f(a, xs[0]), xs[1])..., xs[n-1])`: `start`, then each element folded in, left to right; `start` for none |
 | `xs.pop()` | the last element, taken off `xs`, which must be a `mut` place; a `T?`, `none` when there are none |
