@@ -533,6 +533,14 @@ let names: [str] = ["alice", "bob"]
 
 See [Arrays](arrays.md) for indexing, slicing, and concatenation.
 
+`[K: V]` is the type `Map[K, V]`, a hash map from `K` keys to `V` values
+(see [`Map`](builtins.md#mapk-v)), so `[str: [int64]]` maps strings to
+arrays and `[str: int64]?` is an optional map:
+
+```kod
+let ages: [str: int64] = Map[str, int64]()
+```
+
 ## Structs
 
 Named product types:

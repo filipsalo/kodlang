@@ -147,6 +147,7 @@ of its elements', in order, and a struct's of its fields' unless it has a `hash`
 ## `Map[K, V]`
 
 A built-in generic. Open-addressing hash map (PEP 468 dense + sparse).
+`[K: V]` is another way to write the type `Map[K, V]`.
 
 A map is a value, like an array: `let n = m` gives `n` the map as it is, and
 `m.set(...)` afterwards changes only `m`. So `set`, `remove` and `m[k] = v`
