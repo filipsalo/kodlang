@@ -505,7 +505,7 @@ such methods, nor do `Map` and `Set` have `==` or a hash.
 
 ## Operators
 
-A struct gives the arithmetic and comparison operators a meaning by declaring
+A struct gives the arithmetic, bitwise and comparison operators a meaning by declaring
 methods with reserved names. The operator on the left operand's struct calls
 the method with the right operand as its one argument:
 
@@ -516,6 +516,9 @@ the method with the right operand as its one argument:
 | `a * b` | `op_mul(self, other)` | any type |
 | `a / b` | `op_div(self, other)` | any type |
 | `a % b` | `op_mod(self, other)` | any type |
+| `a & b` | `op_and(self, other)` | any type |
+| `a \| b` | `op_or(self, other)` | any type |
+| `a ^ b` | `op_xor(self, other)` | any type |
 | `a == b`, `a != b` | `op_eq(self, other)` | `bool` |
 | `a < b`, `a > b`, `a <= b`, `a >= b` | `op_lt(self, other)` | `bool` |
 
