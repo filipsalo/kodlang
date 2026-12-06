@@ -129,7 +129,12 @@ module.exports = grammar({
       ),
 
     type_parameters: ($) =>
-      seq("[", sepBy1(",", $.identifier), optional(","), "]"),
+      seq(
+        "[",
+        sepBy1(",", seq($.identifier, optional(seq("=", field("default", $._type))))),
+        optional(","),
+        "]",
+      ),
 
     struct_body: ($) =>
       seq(
