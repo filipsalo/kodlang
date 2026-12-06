@@ -10,6 +10,9 @@ Zed extension for the Kod language:
 - Semantic tokens: names colored by what they are, `mut` ones underlined
   (`languages/kod/semantic_token_rules.json`). Zed asks for them only with
   `"semantic_tokens": "combined"` in the language's settings.
+- Signature help opens by itself, as a call is typed, only with
+  `"auto_signature_help": true` in Zed's settings; otherwise it's the
+  "editor: show signature help" command.
 - A ▶ beside `func main` and each `test` block, which runs `kod run` or
   `kod test` on that test alone, or on the whole file
   (`languages/kod/runnables.scm` and `tasks.json`).

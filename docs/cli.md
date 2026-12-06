@@ -173,7 +173,8 @@ it. From that it gives:
   `is`, a written type's in `let c: Color = .`, else every enum the file
   sees); in a call, the labels of the parameters not given yet (`to: `);
   and of the file's top-level names, its imports and types, and the locals
-  declared before the cursor in its function.
+  declared before the cursor in its function. A function or method comes
+  with its signature beside its name.
 - **Signature help**: typing a call shows the function's parameters, with
   the one being typed marked, by its label once one is written (`to: `) and
   by position before that; in an f-string's `{…}`, the call there.
