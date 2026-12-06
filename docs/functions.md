@@ -403,6 +403,32 @@ print_int(apply(triple, 14)) // 42 — function passed as callback
 A function literal, `func(anon n: int64) -> int64 { return n + 1 }`, is
 a value of its function type too.
 
+### Inferred literal types
+
+A literal can leave out its parameters' types and its return type where they
+can be worked out:
+
+```kod
+let total = [1, 2, 3].reduce(start: 0, with: func(acc, x) { return acc + x })   // 6
+let shortest = ["pear", "fig"].min(key: func(w) { return len(w) })            // "fig"
+let inc: func(int64) -> int64 = func(n) { return n + 1 }
+```
+
+- A parameter without a type takes it from the function type the literal
+  goes to: a call's parameter (a generic function's once its other arguments
+  have settled the type parameters it names), a struct field, a `let` or `mut`
+  with a written type, a variable it's assigned to, or the function's return
+  type for a literal it returns.
+- A literal without `-> T` returns what that function type returns. Where that
+  isn't known, as for a generic function's type parameter that only the
+  literal settles (`K` in `min(key:)`), or where the literal goes nowhere that
+  says, it returns the type of what its body's `return`s give, the first one
+  whose type can be worked out; with no `return` of a value, `none`.
+- A parameter whose type can't be worked out is an error:
+  `` can't tell the type of `n` here; write it, `n: T` ``. So is a return type
+  that can't be: `` can't work out what this function literal returns; write
+  `-> T` ``.
+
 A bare identifier in value position resolves to the function's address
 when no local of that name is in force there. A call `f(args)` goes to a
 struct named `f` first, so `Pt(x: 1)` constructs. Otherwise it does an indirect `blr` when the

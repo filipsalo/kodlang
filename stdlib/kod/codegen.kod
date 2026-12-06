@@ -2015,6 +2015,9 @@ type Codegen = shared struct {
     // id, since a decl id is one module's), and the slot
     // of the function's `#group` (0 until a `spawn` in it is compiled).
     spawn_returns: Map[str, TypeKind] = Map[str, TypeKind]()
+    // A function literal's types as worked out from where it goes, by
+    // `path:decl_id`: a `func(...) -> R` with unknowns for what isn't yet.
+    lit_kinds: Map[str, TypeKind] = Map[str, TypeKind]()
     spawn_group_off: int64 = 0
     // The generic instance whose method bodies are being compiled, or -1.
     body_instance: int64 = -1
@@ -4677,6 +4680,16 @@ type Codegen = shared struct {
             }
         }
         return CallPlan(:slots, :messages, :spans)
+    }
+
+    // A literal argument that leaves its types out takes them from its parameter's.
+    func adopt_call_lits(self, anon args: [ast.CallArg], param_labels: [str], param_defaults: [int64], skip: int64, call_name: str, param_kinds: [TypeKind]) -> none {
+        let plan = self.plan_call(args, :param_labels, :param_defaults, :skip, :call_name)
+        for j, ai in plan.slots {
+            if ai >= 0 and j + skip < len(param_kinds) {
+                self.adopt_lit(args[ai].value, expected: param_kinds[j + skip])
+            }
+        }
     }
 
     // Verify call-site arguments line up with a declared parameter list.
@@ -9127,7 +9140,12 @@ type Codegen = shared struct {
             param_names += [param.name]
             param_default_exprs += [param.default_expr]
         }
-        let return_kind = self.resolve_type(func_decl.return_typ)
+        mut return_kind = self.resolve_type(func_decl.return_typ)
+        if self.lit_infers(func_decl) {
+            let (lit_params, lit_ret) = self.lit_parts(decl_id)
+            param_kinds = lit_params
+            return_kind = lit_ret
+        }
         self.leave(saved_ctx)
         return SigInfo(:param_kinds, :param_labels, :param_names, :return_kind, :param_default_exprs, src_p: p, :decl_id, type_params: func_decl.type_params, :type_args, :param_mut)
     }
@@ -9334,11 +9352,26 @@ type Codegen = shared struct {
         for _type_param in sig.type_params {
             bound.kinds += [.KUnknown]
         }
+        mut later: [int64] = []
         for i, param in sig.src_p.func_decls[sig.decl_id].params {
             let ai = plan.slots[i]
-            if ai >= 0 and not self.lacks_own_type(args[ai].value) {
+            if ai >= 0 and self.lit_needs_context(args[ai].value) {
+                later += [i]
+            } else if ai >= 0 and not self.lacks_own_type(args[ai].value) {
                 self.settle_type_params(param.typ, kind: self.infer_kind(args[ai].value), :sig, :bound)
             }
+        }
+        // A literal that leaves its types out: the parameter's function type, as
+        // far as the other arguments settle it, gives them, and its return settles
+        // what's left.
+        for i in later {
+            let param = sig.src_p.func_decls[sig.decl_id].params[i]
+            let saved_ctx = self.enter(sig.src_p, names: sig.type_params, args: bound.kinds)
+            let expected = self.resolve_type(param.typ)
+            self.leave(saved_ctx)
+            let value = args[plan.slots[i]].value
+            self.adopt_lit(value, :expected)
+            self.settle_type_params(param.typ, kind: self.infer_kind(value), :sig, :bound)
         }
         for i, kind in bound.kinds {
             if kind is .KUnknown {
@@ -9452,6 +9485,7 @@ type Codegen = shared struct {
         let sig = fn_ref.sig
         let attempts = self.report_attempts
         self.check_call_args(args, param_labels: sig.param_labels, param_defaults: sig.param_default_exprs, skip: 0, call_name: fn_ref.name, call_span: span, param_names: sig.param_names)
+        self.adopt_call_lits(args, param_labels: sig.param_labels, param_defaults: sig.param_default_exprs, skip: 0, call_name: fn_ref.name, param_kinds: sig.param_kinds)
         let type_args = self.call_type_args(fn_ref, :args, :chain, report: true)
         if len(type_args) == 0 {
             // Arguments that don't line up or don't compile are the error to fix first.
@@ -16352,6 +16386,7 @@ type Codegen = shared struct {
                 return self.compile_c_function(args, span: self.p.expr_spans[callee_lhs])
             }
             self.check_call_args(args, param_labels: sig.param_labels, param_defaults: sig.param_default_exprs, skip: 0, call_name: f"{mod_or_obj}.{method_name}", call_span: self.p.expr_spans[callee_lhs], param_names: sig.param_names)
+            self.adopt_call_lits(args, param_labels: sig.param_labels, param_defaults: sig.param_default_exprs, skip: 0, call_name: f"{mod_or_obj}.{method_name}", param_kinds: sig.param_kinds)
             let call_slots = self.plan_call(args, param_labels: sig.param_labels, param_defaults: sig.param_default_exprs, skip: 0, call_name: method_name).slots
             self.check_mut_args(args, slots: call_slots, param_mut: sig.param_mut, param_names: sig.param_names, param_kinds: sig.param_kinds, skip: 0, call_name: f"{mod_or_obj}.{method_name}")
             if self.inline_call(sig, owner: -1, recv: 0, :args, slots: call_slots) is Some(inlined) {
@@ -16511,6 +16546,254 @@ type Codegen = shared struct {
         self.pool.free_reg(ptr_r)
         self.rc_mark_owned("x0", slot: rc_cell)
         return .VReg(name: "x0")
+    }
+
+    // Whether literal `fd` leaves a parameter's type or its return type to be
+    // worked out (see docs/functions.md, "Inferred literal types").
+    func lit_infers(self, anon fd: ast.FuncDecl) -> bool {
+        if not (len(fd.name) == 0 or self.is_lambda_name(fd.name)) or fd.local_func or fd.spawned {
+            return false
+        }
+        if fd.return_typ == 0 {
+            return true
+        }
+        for param in fd.params {
+            if param.typ == 0 {
+                return true
+            }
+        }
+        return false
+    }
+
+    // Whether the literal `expr_id` has a parameter without a type, which only
+    // where it goes can give.
+    func lit_needs_context(self, anon expr_id: int64) -> bool {
+        let .FuncLit(decl_id) = self.p.exprs[expr_id] else { return false }
+        let fd = self.p.func_decls[decl_id]
+        if not self.lit_infers(fd) {
+            return false
+        }
+        for param in fd.params {
+            if param.typ == 0 {
+                return true
+            }
+        }
+        return false
+    }
+
+    func lit_key(self, anon decl_id: int64) -> str {
+        return f"{self.p.path}:{decl_id}"
+    }
+
+    // Literal `decl_id`'s parameter and return kinds so far: written ones, then
+    // worked-out ones, else unknown.
+    func lit_parts(self, anon decl_id: int64) -> ([TypeKind], TypeKind) {
+        let fd = self.p.func_decls[decl_id]
+        mut known_params: [TypeKind] = []
+        mut known_return: TypeKind = .KUnknown
+        if self.lit_kinds.get(self.lit_key(decl_id)) is Some(.KFunc(param_kinds, return_kind)) {
+            known_params = param_kinds
+            known_return = return_kind
+        }
+        mut params: [TypeKind] = []
+        for i, param in fd.params {
+            if param.typ != 0 {
+                params += [self.resolve_type(param.typ)]
+            } else if i < len(known_params) {
+                params += [known_params[i]]
+            } else {
+                params += [.KUnknown]
+            }
+        }
+        mut ret = known_return
+        if fd.return_typ != 0 {
+            ret = self.resolve_type(fd.return_typ)
+        }
+        return (params, ret)
+    }
+
+    // Records the literal's kinds and puts them in the signature it was registered with.
+    func set_lit_parts(self, anon decl_id: int64, params: [TypeKind], ret: TypeKind) -> none {
+        self.lit_kinds[self.lit_key(decl_id)] = .KFunc(param_kinds: params, return_kind: ret)
+        if self.p.func_decls[decl_id].in_generic {
+            return
+        }
+        let slot = self.lookup_lambda(decl_id)
+        if slot >= 0 {
+            self.func_sigs[slot].param_kinds = params
+            self.func_sigs[slot].return_kind = ret
+        } else if slot <= -2 {
+            self.scope_fns[-2 - slot].sig.param_kinds = params
+            self.scope_fns[-2 - slot].sig.return_kind = ret
+        }
+    }
+
+    // Gives the literal `expr_id` what `expected`, the function type where it goes,
+    // says of the types it leaves out, and works out its return type from its body
+    // when that says nothing of it.
+    func adopt_lit(self, anon expr_id: int64, expected: TypeKind) -> none {
+        let .FuncLit(decl_id) = self.p.exprs[expr_id] else { return }
+        let fd = self.p.func_decls[decl_id]
+        if not self.lit_infers(fd) {
+            return
+        }
+        mut target = expected
+        if expected is .KOptional(inner) {
+            target = inner
+        }
+        let (params, ret) = self.lit_parts(decl_id)
+        mut new_params = params
+        mut new_ret = ret
+        if target is .KFunc(want_params, want_ret) and len(want_params) == len(params) {
+            for i, param in fd.params {
+                if param.typ == 0 and not self.kind_has_unknown(want_params[i]) {
+                    new_params[i] = want_params[i]
+                }
+            }
+            if fd.return_typ == 0 and not self.kind_has_unknown(want_ret) {
+                new_ret = want_ret
+            }
+        }
+        self.set_lit_parts(decl_id, params: new_params, ret: new_ret)
+        self.settle_lit_return(decl_id)
+    }
+
+    // Works out the return type of literal `decl_id` from its body, once its
+    // parameters' types are known and nothing else has given it.
+    func settle_lit_return(self, anon decl_id: int64) -> none {
+        let fd = self.p.func_decls[decl_id]
+        if not self.lit_infers(fd) or fd.return_typ != 0 {
+            return
+        }
+        let (params, ret) = self.lit_parts(decl_id)
+        if not (ret is .KUnknown) {
+            return
+        }
+        for kind in params {
+            if self.kind_has_unknown(kind) {
+                return
+            }
+        }
+        let found = self.lit_body_return(decl_id, :params)
+        if not self.kind_has_unknown(found) {
+            self.set_lit_parts(decl_id, :params, ret: found)
+        }
+    }
+
+    // What the `return`s of literal `decl_id`'s body give, with its parameters
+    // as `params` and the locals in force here around it.
+    func lit_body_return(self, anon decl_id: int64, params: [TypeKind]) -> TypeKind {
+        let fd = self.p.func_decls[decl_id]
+        let saved_vars = self.vars
+        let saved_slots = self.frame_slots
+        let saved_log = self.bound_log
+        let saved_walk = self.untyped_walk
+        let saved_walk_slots = self.walk_slots
+        let saved_walk_kinds = self.walk_kinds
+        let saved_seen = self.seen_log
+        let saved_naming = self.naming_locals
+        let saved_bound = [v.bound for v in self.vars]
+        let saved_seen_flags = [v.seen for v in self.vars]
+        let no_slots: [int64] = []
+        let no_kinds: [TypeKind] = []
+        let no_seen: [int64] = []
+        self.walk_slots = no_slots
+        self.walk_kinds = no_kinds
+        self.seen_log = no_seen
+        for i, param in fd.params {
+            self.alloc_var(name: param.name, kind: params[i])
+            self.vars[-1].bound = true
+        }
+        self.naming_locals = true
+        for stmt_id in fd.body {
+            self.collect_stmt_vars(:stmt_id)
+        }
+        self.naming_locals = false
+        self.untyped_walk = true
+        let found = self.returned_kind(fd.body)
+        // The slots made here are the literal's, not this function's.
+        for i, v in saved_vars {
+            v.bound = saved_bound[i]
+            v.seen = saved_seen_flags[i]
+        }
+        self.vars = saved_vars
+        self.frame_slots = saved_slots
+        self.bound_log = saved_log
+        self.untyped_walk = saved_walk
+        self.walk_slots = saved_walk_slots
+        self.walk_kinds = saved_walk_kinds
+        self.seen_log = saved_seen
+        self.naming_locals = saved_naming
+        return found
+    }
+
+    // The type of the first value `stmts` return whose type can be worked out,
+    // with what they bind in force as the walk reaches it; void when none
+    // returns a value, unknown when none of those that do can be typed.
+    func returned_kind(self, anon stmts: [int64]) -> TypeKind {
+        mut found: TypeKind = .KVoid
+        for id in stmts {
+            mut kind: TypeKind = .KVoid
+            let mark = len(self.bound_log)
+            match self.p.stmts[id] {
+                .Return(value) -> {
+                    if value != 0 {
+                        kind = self.infer_kind(value)
+                    }
+                }
+                .If(_cond, then_body, else_body) -> {
+                    kind = self.returned_kind(then_body)
+                    self.unbind_to(mark)
+                    if kind.is_void() or kind is .KUnknown {
+                        let other = self.returned_kind(else_body)
+                        if not other.is_void() and not (kind is .KUnknown) {
+                            kind = other
+                        } else if not other.is_void() and not (other is .KUnknown) {
+                            kind = other
+                        }
+                    }
+                }
+                .For(_cond, body) -> kind = self.returned_kind(body)
+                .ForEach(name, iter, body) -> {
+                    let iter_kind = self.infer_kind(iter)
+                    mut elem: TypeKind = .KUnknown
+                    if iter_kind.is_array() {
+                        elem = iter_kind.array_elem()
+                    } else if iter_kind.is_str_or_bytes() {
+                        elem = .KInt64
+                    }
+                    self.update_var_kind(:name, kind: elem)
+                    self.bind_var(name)
+                    kind = self.returned_kind(body)
+                }
+                .MatchStmt(subject, arms) -> {
+                    let subject_kind = self.infer_kind(subject)
+                    for arm_id in arms {
+                        let arm = self.p.match_arms[arm_id]
+                        if kind.is_void() or kind is .KUnknown {
+                            let arm_mark = len(self.bound_log)
+                            self.retype_pattern_bindings(arm.pattern, :subject_kind)
+                            self.bind_pattern(arm.pattern)
+                            let arm_kind = self.returned_kind(arm.body)
+                            self.unbind_to(arm_mark)
+                            if not arm_kind.is_void() {
+                                kind = arm_kind
+                            }
+                        }
+                    }
+                }
+                else self.bind_stmt_names(id)
+            }
+            if not (self.p.stmts[id] is .Let(_n, _t, _v, _m)) and not (self.p.stmts[id] is .LetElse(_p, _v, _e)) {
+                self.unbind_to(mark)
+            }
+            if kind is .KUnknown {
+                found = .KUnknown
+            } else if not kind.is_void() and not self.kind_has_unknown(kind) {
+                return kind
+            }
+        }
+        return found
     }
 
     // What the task of `spawn` gives back: the kind of the call it wraps, which
@@ -16963,6 +17246,7 @@ type Codegen = shared struct {
                         return self.compile_c_function(args, span: self.p.expr_spans[callee_id])
                     }
                     self.check_call_args(args, param_labels: sig.param_labels, param_defaults: sig.param_default_exprs, skip: 0, call_name: name, call_span: self.p.expr_spans[callee_id], param_names: sig.param_names)
+                    self.adopt_call_lits(args, param_labels: sig.param_labels, param_defaults: sig.param_default_exprs, skip: 0, call_name: name, param_kinds: sig.param_kinds)
                     let call_slots = self.plan_call(args, param_labels: sig.param_labels, param_defaults: sig.param_default_exprs, skip: 0, call_name: name).slots
                     self.check_mut_args(args, slots: call_slots, param_mut: sig.param_mut, param_names: sig.param_names, param_kinds: sig.param_kinds, skip: 0, call_name: name)
                     // A call to itself in the tail position is a jump, not a copy of the body.
@@ -17193,6 +17477,7 @@ type Codegen = shared struct {
         let sig = self.interfaces[iface_idx].methods[method_idx].sig
         let attempts_before = self.report_attempts
         self.check_call_args(args, param_labels: sig.param_labels, param_defaults: sig.param_default_exprs, skip: 1, call_name: f"{iface_name}.{method_name}", call_span: span, param_names: sig.param_names)
+        self.adopt_call_lits(args, param_labels: sig.param_labels, param_defaults: sig.param_default_exprs, skip: 1, call_name: f"{iface_name}.{method_name}", param_kinds: sig.param_kinds)
         if self.report_attempts > attempts_before {
             return .VImm(value: 0)
         }
@@ -17447,6 +17732,7 @@ type Codegen = shared struct {
             return .VImm(value: 0)
         }
         self.check_call_args(args, param_labels: sig_labels, param_defaults: sig_defaults, skip: 1, call_name: method_name, call_span: span, param_names: sig_names)
+        self.adopt_call_lits(args, param_labels: sig_labels, param_defaults: sig_defaults, skip: 1, call_name: method_name, param_kinds: sig_params)
         let call_slots = self.plan_call(args, param_labels: sig_labels, param_defaults: sig_defaults, skip: 1, call_name: method_name).slots
         self.check_mut_args(args, slots: call_slots, param_mut: sig_mut, param_names: sig_names, param_kinds: sig_params, skip: 1, call_name: method_name)
         // `mut self`: the receiver is the caller's struct, passed by its place.
@@ -18088,6 +18374,18 @@ type Codegen = shared struct {
         }
         if total == 0 {
             return none
+        }
+        // A literal that leaves its types out takes them from its parameter's.
+        for i, expected in expected_kinds {
+            mut ai = -1
+            if len(slots) == 0 {
+                ai = i
+            } else if i < len(slots) {
+                ai = slots[i]
+            }
+            if ai >= 0 and ai < n_args {
+                self.adopt_lit(args[ai].value, :expected)
+            }
         }
         if self.args_in_registers(args, :expected_kinds, :slots, :total, unheld: not hold_args) {
             return none
@@ -19188,6 +19486,7 @@ type Codegen = shared struct {
                 return self.infer_kind(start)
             }
             .FuncLit(decl_id) -> {
+                self.settle_lit_return(decl_id)
                 if self.p.func_decls[decl_id].in_generic {
                     let sig = self.generic_lit_sig(decl_id)
                     return .KFunc(param_kinds: sig.param_kinds, return_kind: sig.return_kind)
@@ -19643,6 +19942,9 @@ type Codegen = shared struct {
         self.note_wide_fn_local(name, :value)
         mut off = self.find_var_offset(name)
         mut kind = self.resolve_type(typ)
+        if typ != 0 {
+            self.adopt_lit(value, expected: kind)
+        }
         if typ == 0 {
             kind = self.infer_kind(value)
             if self.is_untyped_literal(value) or self.is_none_kind(kind) {
@@ -20717,6 +21019,7 @@ type Codegen = shared struct {
         let sig = info.methods[init_idx].sig
         let before = self.report_attempts
         self.check_call_args(args, param_labels: sig.param_labels, param_defaults: sig.param_default_exprs, skip: 0, call_name: shown, call_span: span, param_names: sig.param_names)
+        self.adopt_call_lits(args, param_labels: sig.param_labels, param_defaults: sig.param_default_exprs, skip: 0, call_name: shown, param_kinds: sig.param_kinds)
         if self.report_attempts > before {
             mut by_field = false
             for arg in args {
@@ -20940,6 +21243,7 @@ type Codegen = shared struct {
             provided += [arg.label]
             mut foff = self.find_field_offset(arg.label, :struct_idx)
             mut field_kind = self.find_field_kind(arg.label, :struct_idx)
+            self.adopt_lit(arg.value, expected: field_kind)
             // Stash ptr_r across the call so it survives any bl in the
             // field expression (constructor calls, rc_alloc for
             // wrapping an optional, etc).
@@ -21925,6 +22229,9 @@ type Codegen = shared struct {
     }
 
     func compile_assign(self, lhs_id: int64, rhs_id: int64) -> none {
+        if self.lit_needs_context(rhs_id) {
+            self.adopt_lit(rhs_id, expected: self.infer_kind(lhs_id))
+        }
         if self.var_signature(lhs_id) is Some(sig) {
             self.compile_var_store(sig, lhs_id: lhs_id, rhs_id: rhs_id)
             return
@@ -22829,6 +23136,9 @@ type Codegen = shared struct {
     }
 
     func compile_return(self, anon value_id: int64) -> none {
+        if value_id != 0 {
+            self.adopt_lit(value_id, expected: self.return_kind)
+        }
         if len(self.inline_ret_lbl) > 0 {
             // A body with no result has no slot: `return none` only evaluates.
             if value_id != 0 and self.inline_ret_off == 0 {
@@ -24337,6 +24647,7 @@ type Codegen = shared struct {
             return .VImm(value: 0)
         }
         self.check_call_args(args, param_labels: sig_labels, param_defaults: sig_defaults, skip: 1, call_name: method, call_span: self.p.expr_spans[value_id], param_names: sig_names)
+        self.adopt_call_lits(args, param_labels: sig_labels, param_defaults: sig_defaults, skip: 1, call_name: method, param_kinds: sig_params)
         let call_slots = self.plan_call(args, param_labels: sig_labels, param_defaults: sig_defaults, skip: 1, call_name: method).slots
         let result = self.pool.alloc_reg()
         let val = self.compile_expr(value_id)
@@ -25748,8 +26059,20 @@ type Codegen = shared struct {
         self.last_marked_line = 0
 
         self.check_sig_types(func_decl.params, return_typ: func_decl.return_typ)
-        for param in func_decl.params {
+        let lit_infers = self.lit_infers(func_decl)
+        mut lit_params: [TypeKind] = []
+        if lit_infers {
+            self.settle_lit_return(fd_id)
+            lit_params = self.lit_parts(fd_id).0
+        }
+        for pi, param in func_decl.params {
             mut kind = self.resolve_type(param.typ)
+            if lit_infers and param.typ == 0 {
+                kind = lit_params[pi]
+                if self.kind_has_unknown(kind) {
+                    self.report_error(f"error: can't tell the type of `{param.name}` here; write it, `{param.name}: T`", span: param.span)
+                }
+            }
             // The method receiver `self` has no type annotation; give it
             // the kind of the enclosing struct so field/method access works.
             if param.name == "self" and owner >= 0 {
@@ -25847,6 +26170,21 @@ type Codegen = shared struct {
         // would end up in the wrong code.
         self.ret_lbl = f"L{func_lbl}$end"
         self.return_kind = self.resolve_type(func_decl.return_typ)
+        if lit_infers and func_decl.return_typ == 0 {
+            self.return_kind = self.lit_parts(fd_id).1
+            if self.return_kind is .KUnknown {
+                mut typed = true
+                for kind in lit_params {
+                    if self.kind_has_unknown(kind) {
+                        typed = false
+                    }
+                }
+                if typed {
+                    self.report_error("error: can't work out what this function literal returns; write `-> T`", span: func_decl.name_span)
+                    self.return_kind = .KVoid
+                }
+            }
+        }
         if lit_env is Some(env) and env.return_kind is Some(spawned) {
             self.return_kind = spawned
         }
@@ -26276,12 +26614,6 @@ type Codegen = shared struct {
                 else none
             }
         }
-        for ld_id in lambda_decl_ids {
-            if len(self.p.func_decls[ld_id].captures) == 0 and not self.p.func_decls[ld_id].spawned and not self.p.func_decls[ld_id].in_generic {
-                self.compile_func(fd_id: ld_id, struct_name: "", override_lbl: "")
-            }
-        }
-
         // Compile any `test "..." { ... }` blocks. Each becomes a normal
         // function with a synthesized label `<prefix>$__test_N`, plus a
         // per-module dispatcher `<prefix>$__run_tests` that resets the
@@ -26340,6 +26672,13 @@ type Codegen = shared struct {
             // Its own row, so a test's caller isn't taken for the last test;
             // a backtrace ends there (inspect.TEST_RUNNER).
             self.emit_symtab_entry(run_lbl, name: "kod test", file: self.p.path, line: 0)
+        }
+
+        // After every body that may use them, which give the types a literal leaves out.
+        for ld_id in lambda_decl_ids {
+            if len(self.p.func_decls[ld_id].captures) == 0 and not self.p.func_decls[ld_id].spawned and not self.p.func_decls[ld_id].in_generic {
+                self.compile_func(fd_id: ld_id, struct_name: "", override_lbl: "")
+            }
         }
 
         // Emit the method bodies of generic instances that something uses, and the generic
@@ -26891,6 +27230,7 @@ type Codegen = shared struct {
             return self.compile_generic_call(m.fn_ref, args: all, chain: 0, :span)
         }
         self.check_call_args(all, param_labels: sig.param_labels, param_defaults: sig.param_default_exprs, skip: 0, call_name: m.name, call_span: span, param_names: sig.param_names)
+        self.adopt_call_lits(all, param_labels: sig.param_labels, param_defaults: sig.param_default_exprs, skip: 0, call_name: m.name, param_kinds: sig.param_kinds)
         let slots = self.plan_call(all, param_labels: sig.param_labels, param_defaults: sig.param_default_exprs, skip: 0, call_name: m.name).slots
         self.check_mut_args(all, :slots, param_mut: sig.param_mut, param_names: sig.param_names, param_kinds: sig.param_kinds, skip: 0, call_name: m.name)
         self.prepare_args_with_kinds(all, expected_kinds: sig.param_kinds, default_exprs: sig.param_default_exprs, src_p: sig.src_p, :slots)
