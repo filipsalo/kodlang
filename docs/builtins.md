@@ -149,6 +149,14 @@ of its elements', in order, and a struct's of its fields' unless it has a `hash`
 A built-in generic. Open-addressing hash map (PEP 468 dense + sparse).
 `[K: V]` is another way to write the type `Map[K, V]`.
 
+`["a": 1, "b": 2]` is a map literal: the keys and values are evaluated in
+order, each pair `set` as it comes, so a repeated key keeps its first place
+and its last value. Its type is the one where it goes, such as a parameter, a
+field or a `let` with a type, and otherwise the first key's and value's
+(`[str: int64]` here). `[:]` is an empty map, and needs a type from where it
+goes. The keys and values take theirs from the map's, so in
+`let groups: [str: Set[int64]] = ["even": [0, 2]]` the value is a set.
+
 A map is a value, like an array: `let n = m` gives `n` the map as it is, and
 `m.set(...)` afterwards changes only `m`. So `set`, `remove` and `m[k] = v`
 need a map that may be changed, a `mut` binding, a field, or a `mut`
@@ -158,7 +166,7 @@ map another holder still has is changed. A [`Set[T]`](#sett) is a value the
 same way.
 
 ```kod
-mut m: Map[str, int64] = Map[str, int64]()
+mut m: [str: int64] = [:]
 m.set("a", 1)
 m.set("b", 2)
 match m.get("a") {

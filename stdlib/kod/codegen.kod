@@ -2018,8 +2018,9 @@ type Codegen = shared struct {
     // A function literal's types as worked out from where it goes, by
     // `path:decl_id`: a `func(...) -> R` with unknowns for what isn't yet.
     lit_kinds: Map[str, TypeKind] = Map[str, TypeKind]()
-    // Array literals that are sets, by `path:expr`: the `Set` instance each is.
-    set_lits: Map[str, int64] = Map[str, int64]()
+    // Array literals that are sets and map literals typed by where they go,
+    // by `path:expr`: the `Set` or `Map` instance each is.
+    lit_insts: Map[str, int64] = Map[str, int64]()
     spawn_group_off: int64 = 0
     // The generic instance whose method bodies are being compiled, or -1.
     body_instance: int64 = -1
@@ -9174,7 +9175,10 @@ type Codegen = shared struct {
         match self.p.exprs[expr_id] {
             .NoneLit -> return true
             .ArrayLit(elements) -> return self.set_lit(expr_id) < 0 and (len(elements) == 0 or self.lacks_own_type(elements[0]))
-            .Call(_callee, _args) -> {
+            .Call(_callee, args) -> {
+                if self.is_map_lit(expr_id) {
+                    return self.lit_insts.get(f"{self.p.path}:{expr_id}") is none and (len(args) == 0 or self.lacks_own_type(args[0].value) or self.lacks_own_type(args[1].value))
+                }
                 for e in self.p.tuple_elements(expr_id) {
                     if self.lacks_own_type(e) {
                         return true
@@ -12848,6 +12852,12 @@ type Codegen = shared struct {
             }
             .Chain(exprs, ops) -> return self.compile_chain(:exprs, :ops)
             .Call(callee, args) -> {
+                if self.is_map_lit(expr_id) {
+                    let hold_mark = len(self.holds)
+                    let map = self.compile_map_lit(expr_id, :args)
+                    self.release_holds(hold_mark)
+                    return self.rc_call_result(expr_id, :callee, val: map)
+                }
                 let hold_mark = len(self.holds)
                 if len(self.p.tuple_elements(expr_id)) > 0 {
                     let tuple = self.compile_tuple_lit(expr_id)
@@ -16644,6 +16654,10 @@ type Codegen = shared struct {
     // says of the types it leaves out, and works out its return type from its body
     // when that says nothing of it.
     func adopt_lit(self, anon expr_id: int64, expected: TypeKind) -> none {
+        if self.is_map_lit(expr_id) {
+            self.adopt_map_lit(expr_id, :expected)
+            return
+        }
         if self.p.exprs[expr_id] is .ArrayLit(elements) {
             if expected.is_array() {
                 for e in elements {
@@ -16688,22 +16702,102 @@ type Codegen = shared struct {
         let .KStruct(idx, _args) = target else { return }
         let template = self.structs[idx].template_idx
         if template >= 0 and self.hashed_arg_noun(template) == "element" {
-            self.set_lits[f"{self.p.path}:{expr_id}"] = idx
+            self.lit_insts[f"{self.p.path}:{expr_id}"] = idx
         }
+    }
+
+    // Whether `expr_id` is a map literal, `[k: v, ...]` or `[:]`.
+    func is_map_lit(self, anon expr_id: int64) -> bool {
+        let .Call(callee, _args) = self.p.exprs[expr_id] else { return false }
+        return self.p.exprs[callee] is .Ident(name) and name == "$map"
+    }
+
+    // A map literal where a `Map` is expected is that map, and its keys and
+    // values take the map's types as other literals do.
+    func adopt_map_lit(self, anon expr_id: int64, expected: TypeKind) -> none {
+        mut target = expected
+        if expected is .KOptional(inner) {
+            target = inner
+        }
+        let .KStruct(idx, _type_args) = target else { return }
+        let template = self.structs[idx].template_idx
+        if template < 0 or self.hashed_arg_noun(template) != "key" {
+            return
+        }
+        self.lit_insts[f"{self.p.path}:{expr_id}"] = idx
+        let .Call(_callee, args) = self.p.exprs[expr_id] else { return }
+        let kinds = self.structs[idx].template_args
+        for i, arg in args {
+            self.adopt_lit(arg.value, expected: kinds[i % 2])
+        }
+    }
+
+    // The `Map` instance map literal `expr_id` is: the one where it goes, else
+    // the one its first key and value give, or -1 when they give none.
+    func map_lit_inst(self, anon expr_id: int64) -> int64 {
+        if self.lit_insts.get(f"{self.p.path}:{expr_id}") is Some(idx) {
+            return idx
+        }
+        let .Call(_callee, args) = self.p.exprs[expr_id] else { return -1 }
+        if len(args) < 2 or self.lacks_own_type(args[0].value) or self.lacks_own_type(args[1].value) {
+            return -1
+        }
+        let key_kind = self.infer_kind(args[0].value)
+        let value_kind = self.infer_kind(args[1].value)
+        if self.kind_has_unknown(key_kind) or self.kind_has_unknown(value_kind) or self.kind_has_void(key_kind) or self.kind_has_void(value_kind) {
+            return -1
+        }
+        let template = self.find_struct_idx("Map")
+        let span = self.p.expr_spans[expr_id]
+        return self.instantiate_struct([key_kind, value_kind], template_idx: template, arg_spans: [span, span], whole: span)
+    }
+
+    // Builds map literal `expr_id`: an empty map, then each key's `set`, in order.
+    func compile_map_lit(self, anon expr_id: int64, args: [ast.CallArg]) -> Val {
+        let inst = self.map_lit_inst(expr_id)
+        if inst < 0 {
+            for arg in args {
+                self.compile_discard(arg.value)
+            }
+            self.report_cannot_infer(expr_id, what: "this map")
+            return .VImm(value: 0)
+        }
+        let span = self.p.expr_spans[expr_id]
+        let no_args: [ast.CallArg] = []
+        if len(args) == 0 {
+            return self.compile_struct_construct(no_args, struct_idx: inst, :span)
+        }
+        let kind = TypeKind.KStruct(idx: inst, type_args: [])
+        let .Call(callee, _args) = self.p.exprs[expr_id] else { return .VImm(value: 0) }
+        let empty = self.p.alloc_expr(ast.Expr.Call(:callee, args: no_args), :span)
+        self.lit_insts[f"{self.p.path}:{empty}"] = inst
+        let name = self.fresh("__map")
+        let off = self.alloc_var(:name, :kind)
+        self.vars[-1].bound = true
+        self.compile_store(dest_off: off, :kind, value_id: empty)
+        let recv = self.p.alloc_expr(ast.Expr.Ident(:name), :span)
+        for i in 0..len(args) / 2 {
+            let key = args[i * 2].value
+            self.compile_discard(self.method_call_on(recv, method: "set", args: [key, args[i * 2 + 1].value], labels: ["", ""], span: self.p.expr_spans[key]))
+        }
+        // The map leaves its slot for the statement to own.
+        self.emit_ldr(off, reg: "x0")
+        self.emit_str_raw(off, reg: "xzr")
+        return .VReg(name: "x0")
     }
 
     // The `Set` instance array literal `expr_id` is, or -1 when it's an array.
     func set_lit(self, anon expr_id: int64) -> int64 {
-        return self.set_lits.get(f"{self.p.path}:{expr_id}")? or -1
+        return self.lit_insts.get(f"{self.p.path}:{expr_id}")? or -1
     }
 
     // Builds the set array literal `expr_id` is, with its `init`.
     func compile_set_lit(self, anon expr_id: int64, set_idx: int64) -> Val {
         let key = f"{self.p.path}:{expr_id}"
-        self.set_lits.remove(key)
+        self.lit_insts.remove(key)
         let init_idx = must self.structs[set_idx].method_idx.get("init")
         let val = self.compile_init_call([ast.CallArg(label: "", label_span: self.p.expr_spans[expr_id], value: expr_id)], struct_idx: set_idx, :init_idx, span: self.p.expr_spans[expr_id])
-        self.set_lits[key] = set_idx
+        self.lit_insts[key] = set_idx
         return self.rc_temp_val(val, kind: .KStruct(idx: set_idx, type_args: []))
     }
 
@@ -19243,6 +19337,13 @@ type Codegen = shared struct {
                         if name == "$moved" {
                             return self.infer_kind(args[0].value)
                         }
+                        if name == "$map" {
+                            let inst = self.map_lit_inst(expr_id)
+                            if inst < 0 {
+                                return .KUnknown
+                            }
+                            return .KStruct(idx: inst, type_args: [])
+                        }
                         if name == "$tuple" {
                             return self.tuple_lit_kind(self.p.tuple_elements(expr_id), span: self.p.expr_spans[expr_id])
                         }
@@ -20210,6 +20311,7 @@ type Codegen = shared struct {
         match self.p.exprs[value_id] {
             .NoneLit -> return true
             .ArrayLit(elements) -> return len(elements) == 0 and self.set_lit(value_id) < 0
+            .Call(_callee, args) -> return len(args) == 0 and self.is_map_lit(value_id) and self.lit_insts.get(f"{self.p.path}:{value_id}") is none
             else return false
         }
     }
@@ -22282,7 +22384,7 @@ type Codegen = shared struct {
     }
 
     func compile_assign(self, lhs_id: int64, rhs_id: int64) -> none {
-        if self.lit_needs_context(rhs_id) or self.p.exprs[rhs_id] is .ArrayLit(_elements) {
+        if self.lit_needs_context(rhs_id) or self.p.exprs[rhs_id] is .ArrayLit(_elements) or self.is_map_lit(rhs_id) {
             self.adopt_lit(rhs_id, expected: self.infer_kind(lhs_id))
         }
         if self.var_signature(lhs_id) is Some(sig) {

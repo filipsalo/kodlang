@@ -535,10 +535,12 @@ See [Arrays](arrays.md) for indexing, slicing, and concatenation.
 
 `[K: V]` is the type `Map[K, V]`, a hash map from `K` keys to `V` values
 (see [`Map`](builtins.md#mapk-v)), so `[str: [int64]]` maps strings to
-arrays and `[str: int64]?` is an optional map:
+arrays and `[str: int64]?` is an optional map. A map literal lists keys and
+their values, and `[:]` is an empty map:
 
 ```kod
-let ages: [str: int64] = Map[str, int64]()
+let ages = ["ann": 31, "bo": 4]
+mut seen: [str: bool] = [:]
 ```
 
 ## Structs
