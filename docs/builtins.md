@@ -156,6 +156,7 @@ field or a `let` with a type, and otherwise the first key's and value's
 (`[str: int64]` here). `[:]` is an empty map, and needs a type from where it
 goes. The keys and values take theirs from the map's, so in
 `let groups: [str: Set[int64]] = ["even": [0, 2]]` the value is a set.
+`[w: len(w) for w in words]` is a map comprehension (see [Comprehensions](arrays.md#comprehensions)).
 
 A map is a value, like an array: `let n = m` gives `n` the map as it is, and
 `m.set(...)` afterwards changes only `m`. So `set`, `remove` and `m[k] = v`

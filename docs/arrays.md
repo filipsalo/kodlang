@@ -223,6 +223,18 @@ their order, as if it were appended in the loops' body, and what it is converts 
 the array goes to: `let ids: [int64?] = [i for i in 0..3]`. Where the array goes nowhere that
 says its type, it's an array of `elem`'s.
 
+`[key: value for x in xs]` makes a map the same way, setting `key` to `value` each time
+round, so a later value for a key replaces an earlier one and the key keeps its first place:
+
+<!-- kod: let words = ["pear", "fig", "apple"] -->
+```kod
+let lengths = [w: len(w) for w in words]                  // {pear: 4, fig: 3, apple: 5}
+let long_at: [str: int64] = [w: i for i, w in words if len(w) > 3]
+```
+
+Its type is the one where it goes, else a map of `key`'s and `value`'s (see
+[map literals](builtins.md#mapk-v)).
+
 ## Comparing
 
 `==` and `!=` compare two arrays of the same type element by element: they are

@@ -12735,6 +12735,14 @@ type Codegen = shared struct {
                     let no_elements: [int64] = []
                     return self.compile_array_lit_typed(no_elements, expected_elem: self.acc_kind(name).array_elem())
                 }
+                if name.starts_with("$macc") {
+                    let .KStruct(idx, _type_args) = self.acc_kind(name) else {
+                        self.report_cannot_infer(expr_id, what: "this map")
+                        return .VImm(value: 0)
+                    }
+                    let no_args: [ast.CallArg] = []
+                    return self.compile_struct_construct(no_args, struct_idx: idx, span: self.p.expr_spans[expr_id])
+                }
                 if self.const_signature(expr_id) is Some(const_sig) {
                     return self.read_const(expr_id, sig: const_sig)
                 }
@@ -16706,6 +16714,23 @@ type Codegen = shared struct {
         }
     }
 
+    // The key and value of a map comprehension's `__comp.set(k, v)`, if `expr_id` is one.
+    func comp_set_args(self, anon expr_id: int64) -> [ast.CallArg]? {
+        let .Call(callee, args) = self.p.exprs[expr_id] else { return none }
+        let .Binary(recv, op, method) = self.p.exprs[callee] else { return none }
+        if op is .Dot and len(args) == 2 and self.p.exprs[recv] is .Ident(acc) and acc.starts_with("__comp") and self.p.exprs[method] is .Ident(name) and name == "set" {
+            return args
+        }
+        return none
+    }
+
+    // Whether `kind` is a `Map` instance.
+    func is_map_kind(self, anon kind: TypeKind) -> bool {
+        let .KStruct(idx, _type_args) = kind else { return false }
+        let template = self.structs[idx].template_idx
+        return template >= 0 and self.hashed_arg_noun(template) == "key"
+    }
+
     // Whether `expr_id` is a map literal, `[k: v, ...]` or `[:]`.
     func is_map_lit(self, anon expr_id: int64) -> bool {
         let .Call(callee, _args) = self.p.exprs[expr_id] else { return false }
@@ -18838,8 +18863,10 @@ type Codegen = shared struct {
         if target is .KOptional(inner) {
             target = inner
         }
-        if target.is_array() and self.p.stmts[arm.pre[0]] is .Let(_name, _typ, value, _mutable) and self.p.exprs[value] is .Ident(acc) {
-            self.acc_kinds[f"{acc} {self.ret_lbl}"] = target
+        if self.p.stmts[arm.pre[0]] is .Let(_name, _typ, value, _mutable) and self.p.exprs[value] is .Ident(acc) {
+            if (target.is_array() and acc.starts_with("$acc")) or (acc.starts_with("$macc") and self.is_map_kind(target)) {
+                self.acc_kinds[f"{acc} {self.ret_lbl}"] = target
+            }
         }
         let result_r = self.pool.alloc_reg()
         let skip_lbl = self.fresh("Lcomp")
@@ -18851,7 +18878,8 @@ type Codegen = shared struct {
     }
 
     // The type of the array a comprehension begins with, `$acc` and the statement that
-    // fills it: an array of what that appends.
+    // fills it: an array of what that appends. For a map's, `$macc`, the map its
+    // `set` gives.
     func acc_kind(self, anon name: str) -> TypeKind {
         if self.acc_kinds.get(f"{name} {self.ret_lbl}") is Some(kind) {
             return kind
@@ -18862,7 +18890,12 @@ type Codegen = shared struct {
         for v in self.vars {
             saved += [v.kind]
         }
-        let elem = self.appended_kind([parsing.str_to_int(name[4..])])
+        let is_map = name.starts_with("$macc")
+        mut stmt = name[4..]
+        if is_map {
+            stmt = name[5..]
+        }
+        let elem = self.appended_kind([parsing.str_to_int(stmt)])
         self.unbind_to(mark)
         self.drop_walk_kinds(kinds_mark)
         if not self.untyped_walk {
@@ -18872,6 +18905,9 @@ type Codegen = shared struct {
         }
         if elem.is_void() or self.is_none_kind(elem) or self.kind_has_unknown(elem) {
             return .KUnknown
+        }
+        if is_map {
+            return elem
         }
         return self.array_kind_of(elem)
     }
@@ -18900,6 +18936,18 @@ type Codegen = shared struct {
                     if self.p.exprs[rhs] is .ArrayLit(elements) and len(elements) == 1 {
                         return self.infer_kind(elements[0])
                     }
+                }
+                // A map comprehension's `__comp.set(k, v)`: the map of their types.
+                .ExprStmt(e) if self.comp_set_args(e) is not none -> {
+                    let pair = must self.comp_set_args(e)
+                    let key_kind = self.infer_kind(pair[0].value)
+                    let value_kind = self.infer_kind(pair[1].value)
+                    if self.kind_has_unknown(key_kind) or self.kind_has_unknown(value_kind) or self.kind_has_void(key_kind) or self.kind_has_void(value_kind) {
+                        return .KUnknown
+                    }
+                    let span = self.p.expr_spans[e]
+                    let inst = self.instantiate_struct([key_kind, value_kind], template_idx: self.find_struct_idx("Map"), arg_spans: [span, span], whole: span)
+                    return .KStruct(idx: inst, type_args: [])
                 }
                 else self.bind_stmt_names(id)
             }
@@ -19271,7 +19319,7 @@ type Codegen = shared struct {
             .BytesLit(value) -> return .KBytes
             .NoneLit -> return .KOptional(inner: .KVoid)
             .Ident(name) -> {
-                if name.starts_with("$acc") {
+                if name.starts_with("$acc") or name.starts_with("$macc") {
                     return self.acc_kind(name)
                 }
                 let i = self.var_index(name)

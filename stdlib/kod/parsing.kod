@@ -2618,7 +2618,7 @@ type Parser = shared struct {
                     return self.parse_comprehension(elements[0], :from, :span)
                 }
                 if len(elements) == 1 and self.at(.Colon) {
-                    return self.parse_map_lit(elements[0], :span)
+                    return self.parse_map_lit(elements[0], :from, :span)
                 }
                 if not self.try_consume(.Comma) {
                     break
@@ -2701,7 +2701,9 @@ type Parser = shared struct {
     // The rest of `[elem for x in xs if cond]`, after `elem`, which begins at token `from`:
     // the loops and tests as statements around an append to a hidden array. Its type is
     // the elements', which codegen works out from the statement named in `$acc`.
-    func parse_comprehension(self, anon elem: int64, from: int64, span: ast.Span) -> int64 {
+    // With a `value`, `[elem: value for ...]`, it's a map's comprehension: each
+    // round `set`s `elem` to `value` in a hidden map, named in `$macc`.
+    func parse_comprehension(self, anon elem: int64, from: int64, span: ast.Span, value: int64 = 0) -> int64 {
         self.binding_exprs += 1
         let to = self.pos
         mut clauses: [CompClause] = []
@@ -2742,14 +2744,24 @@ type Parser = shared struct {
         self.expect(.CloseBracket)
         let acc = f"__comp{len(self.exprs)}"
         let target = self.alloc_expr(ast.Expr.Ident(name: acc), :span)
-        let item = self.alloc_expr(ast.Expr.ArrayLit(elements: [elem]), span: self.expr_spans[elem])
-        mut inner = [self.alloc_stmt(ast.Stmt.PlusAssign(lhs: target, rhs: item))]
+        mut inner: [int64] = []
+        mut start_name = "$acc"
+        if value != 0 {
+            let method = self.alloc_expr(ast.Expr.Ident(name: "set"), span: self.expr_spans[elem])
+            let callee = self.alloc_expr(ast.Expr.Binary(lhs: target, op: ast.Op.Dot, rhs: method), span: self.expr_spans[elem])
+            let pair = [ast.CallArg(label: "", label_span: self.expr_spans[elem], value: elem), ast.CallArg(label: "", label_span: self.expr_spans[value], :value)]
+            inner = [self.alloc_stmt(ast.Stmt.ExprStmt(expr: self.alloc_expr(ast.Expr.Call(:callee, args: pair), span: self.expr_spans[elem])))]
+            start_name = "$macc"
+        } else {
+            let item = self.alloc_expr(ast.Expr.ArrayLit(elements: [elem]), span: self.expr_spans[elem])
+            inner = [self.alloc_stmt(ast.Stmt.PlusAssign(lhs: target, rhs: item))]
+        }
         mut k = len(clauses) - 1
         for k >= 0 {
             inner = [self.comp_clause(clauses[k], :inner, :from, :to)]
             k -= 1
         }
-        let start = self.alloc_expr(ast.Expr.Ident(name: f"$acc{inner[0]}"), :span)
+        let start = self.alloc_expr(ast.Expr.Ident(name: f"{start_name}{inner[0]}"), :span)
         let pre = [self.alloc_stmt(ast.Stmt.Let(name: acc, typ: 0, value: start, mutable: true))] + inner
         let arg = ast.CallArg(label: "", label_span: span, value: self.alloc_expr(ast.Expr.Ident(name: acc), :span))
         let body = self.alloc_expr(ast.Expr.Call(callee: self.alloc_expr(ast.Expr.Ident(name: "$moved"), :span), args: [arg]), :span)
@@ -2810,7 +2822,7 @@ type Parser = shared struct {
 
     // The rest of `[k: v, ...]`, after its first key: a call of `$map` with
     // each key and its value as arguments, in order.
-    func parse_map_lit(self, anon first_key: int64, span: ast.Span) -> int64 {
+    func parse_map_lit(self, anon first_key: int64, from: int64, span: ast.Span) -> int64 {
         mut args: [ast.CallArg] = []
         mut key = first_key
         for true {
@@ -2819,6 +2831,9 @@ type Parser = shared struct {
             let value = self.parse_expr()
             args += [ast.CallArg(label: "", label_span: self.expr_spans[key], value: key), ast.CallArg(label: "", label_span: self.expr_spans[value], value: value)]
             self.skip_newlines()
+            if len(args) == 2 and self.at(.KwFor) {
+                return self.parse_comprehension(key, :from, :span, :value)
+            }
             if not self.try_consume(.Comma) {
                 break
             }
