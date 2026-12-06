@@ -244,7 +244,12 @@ the same with `default:`, changes the value where the struct keeps it: `m`,
 `k` and `v` are evaluated first (in that order), then `op_index_take` (or
 `op_index_take_or` with the default) takes the value out, the change is
 made to it, and `op_index_set` puts it back. Since nothing else holds the
-value meanwhile, appending to an array in a map doesn't copy it. Without
+value meanwhile, appending to an array in a map doesn't copy it. A method that
+takes `mut self`, called on an entry with `default:` (or on a place in one), is
+a change the same way, so `neighbours[a, default: Set[int64]()].add(b)` adds to
+the set in the map, making it first if `a` has none; the method's arguments are
+evaluated before the value is taken out, and what it returns is the call's
+value. Without
 `default:` the key must be there; a `Map` panics when it isn't
 (`` key not in map ``). A struct that declares neither take method gets
 `m[k] += v` as `op_index` and then `op_index_set`, each with the same `m`

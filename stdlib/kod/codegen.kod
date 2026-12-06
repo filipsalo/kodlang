@@ -583,6 +583,20 @@ type Val = enum {
     VStrLbl(page: str)
 }
 
+// A change in a struct's entry under way (entry_begin): the struct and the key
+// stashed, the call that takes the entry out, the local it goes in and its
+// slot, and the changed place with the entry replaced by that local.
+type EntryTaking = struct {
+    recv: int64
+    key: int64
+    take_call: int64
+    local: int64
+    off: int64
+    value_kind: TypeKind
+    target: int64
+    span: ast.Span
+}
+
 // ── Loop label stack entry ────────────────────────────────────────────────────
 
 // A loop condition's `name < e` (dir 1) or `name > e` (dir -1).
@@ -17386,6 +17400,9 @@ type Codegen = shared struct {
         self.check_mut_args(args, slots: call_slots, param_mut: sig_mut, param_names: sig_names, param_kinds: sig_params, skip: 1, call_name: method_name)
         // `mut self`: the receiver is the caller's struct, passed by its place.
         let mut_self = len(sig_mut) > 0 and sig_mut[0]
+        if mut_self and self.compile_entry_call(args, :receiver_id, :method_name, :span) is Some(changed) {
+            return changed
+        }
         if mut_self and not self.array_changeable(receiver_id) {
             for arg in args {
                 self.compile_discard(arg.value)
@@ -22351,6 +22368,71 @@ type Codegen = shared struct {
             self.compile_discard(self.method_call_on(parts[0], method: "op_index_set", args: [parts[1], rhs], labels: ["", ""], :span))
             return true
         }
+        let taking = self.entry_begin(target, :entry)
+        mut value = rhs
+        if not self.is_stable(rhs) {
+            if op is none {
+                value = self.stash_operand_as(rhs, kind: self.infer_kind(taking.target))
+            } else {
+                value = self.stash_chain_operand(rhs)
+            }
+        }
+        let held = self.entry_take(taking)
+        self.compile_update(taking.target, rhs: value, :op)
+        self.entry_put(taking, :held)
+        return true
+    }
+
+    // `m[k, default: d].add(x)`: a `mut self` method on an entry, or on a place
+    // in one, is called on the entry taken out into a local, which is then put
+    // back, as compile_entry_update changes one. The arguments are worked out
+    // before the entry is taken. None when the receiver isn't in an entry.
+    func compile_entry_call(self, anon args: [ast.CallArg], receiver_id: int64, method_name: str, span: ast.Span) -> Val? {
+        let entry = self.entry_root(receiver_id)
+        if entry == 0 {
+            return none
+        }
+        let taking = self.entry_begin(receiver_id, :entry)
+        mut values: [int64] = []
+        mut labels: [str] = []
+        for arg in args {
+            mut v = arg.value
+            if not self.is_stable(v) {
+                v = self.stash_chain_operand(v)
+            }
+            values += [v]
+            labels += [arg.label]
+        }
+        let call = self.method_call_on(taking.target, method: method_name, args: values, :labels, :span)
+        let result_kind = self.infer_kind(call)
+        let held = self.entry_take(taking)
+        if result_kind is .KVoid or result_kind is .KUnknown {
+            self.compile_discard(call)
+            self.entry_put(taking, :held)
+            return .VImm(value: 0)
+        }
+        // The result waits in a slot of its own while the entry goes back.
+        let name = self.fresh("__entry_result")
+        let off = self.alloc_var(:name, kind: result_kind)
+        self.vars[-1].bound = true
+        self.compile_store(dest_off: off, kind: result_kind, value_id: call)
+        self.entry_put(taking, :held)
+        if self.rc_heap_kind(result_kind) {
+            // A fresh reference, owned by the expression now, not by the slot: the
+            // call's caller marks it as a temp, as for any call.
+            self.emit_ldr(off, reg: "x0")
+            self.emit_str_raw(off, reg: "xzr")
+            return .VReg(name: "x0")
+        }
+        return self.compile_expr(self.p.alloc_expr(ast.Expr.Ident(:name), :span))
+    }
+
+    // The first steps of a change in `entry`, an entry on `target`'s path: the
+    // struct, the key and the default worked out, a local made for the entry's
+    // value, and `target` with the entry replaced by that local.
+    func entry_begin(self, anon target: int64, entry: int64) -> EntryTaking {
+        let parts = self.entry_parts(entry)
+        let span = self.p.expr_spans[target]
         let recv = self.stash_place(parts[0])
         let key = self.stash_chain_operand(parts[1])
         let take = self.method_call_on(recv, method: "op_index_take", args: [key], labels: [""], :span)
@@ -22366,37 +22448,37 @@ type Codegen = shared struct {
         self.vars[-1].declared_mut = true
         let local = self.p.alloc_expr(ast.Expr.Ident(:name), :span)
         let new_target = self.entry_target(target, :entry, replacement: local)
-        mut value = rhs
-        if not self.is_stable(rhs) {
-            if op is none {
-                value = self.stash_operand_as(rhs, kind: self.infer_kind(new_target))
-            } else {
-                value = self.stash_chain_operand(rhs)
-            }
-        }
-        let is_map = self.rc_heap_kind(value_kind) and self.is_builtin_map(self.infer_kind(recv))
+        return EntryTaking(:recv, :key, :take_call, :local, :off, :value_kind, target: new_target, :span)
+    }
+
+    // Takes the entry out into its local; gives back the slot that holds the
+    // map's place for a panic (hold_taken), or 0.
+    func entry_take(self, anon taking: EntryTaking) -> int64 {
+        let is_map = self.rc_heap_kind(taking.value_kind) and self.is_builtin_map(self.infer_kind(taking.recv))
         if is_map {
             self.push_wdata_addr("_kod_taken", dst: "x16", tmp: "x17")
             self.emit_store("xzr", base: "x16")
         }
-        self.compile_store(dest_off: off, kind: value_kind, value_id: take_call)
-        mut held: int64 = 0
+        self.compile_store(dest_off: taking.off, kind: taking.value_kind, value_id: taking.take_call)
         if is_map {
-            held = self.hold_taken(off)
+            return self.hold_taken(taking.off)
         }
-        self.compile_update(new_target, rhs: value, :op)
-        self.compile_discard(self.method_call_on(recv, method: "op_index_set", args: [key, local], labels: ["", ""], :span))
+        return 0
+    }
+
+    // Puts the entry's local back (op_index_set) and lets go of what was held.
+    func entry_put(self, anon taking: EntryTaking, held: int64) -> none {
+        self.compile_discard(self.method_call_on(taking.recv, method: "op_index_set", args: [taking.key, taking.local], labels: ["", ""], span: taking.span))
         if held != 0 {
             self.emit_ldr(held, reg: "x17")
             self.emit_str_raw(held, reg: "xzr")
             self.rc_release_x17()
         }
-        if self.rc_heap_kind(value_kind) {
-            self.emit_ldr(off, reg: "x17")
-            self.emit_str_raw(off, reg: "xzr")
+        if self.rc_heap_kind(taking.value_kind) {
+            self.emit_ldr(taking.off, reg: "x17")
+            self.emit_str_raw(taking.off, reg: "xzr")
             self.rc_release_x17()
         }
-        return true
     }
 
     // After a map's op_index_take has put its entry's value in the slot
