@@ -601,15 +601,51 @@ from the arguments:
 - An argument with no type of its own (`none`, `[]`, `.Red`) settles nothing,
   but takes its type from the parameter once the others have settled it:
   with `func add[T](xs: [T], x: T)`, `add(xs: [], x: 1)` makes `T` an `int64`.
-- A parameter left to its default settles nothing either.
+- A parameter left to its default settles nothing either; a type parameter
+  that only such a parameter names takes [its default](#defaults).
 - Only arguments count. Neither the return type nor where the result goes
   matters, so a type parameter that no argument settles is an error, even in
   `let xs: [int64] = empty()`:
   `` cannot infer `T` in the call to `empty`; write the type arguments: `empty[T](...)` ``.
 
+### Defaults
+
+A type parameter can have a default, written `= T` after its name. It is used
+when no argument settles the parameter, typically because the parameter that
+mentions it was left to its own default:
+
+```kod
+func smallest[T, K = T](anon xs: [T], key: (func(T) -> K)? = none) -> T? {
+    if len(xs) == 0 {
+        return none
+    }
+    mut best = xs[0]
+    for x in xs {
+        if key is Some(f) {
+            if f(x) < f(best) {
+                best = x
+            }
+        } else if x < best {
+            best = x
+        }
+    }
+    return best
+}
+
+let a = smallest([3, 1, 2])                                         // 1, with K = int64
+let b = smallest(["ccc", "a", "bb"], key: func(s: str) -> int64 {   // "a", with K = int64
+    return len(s)
+})
+```
+
+A default may name the type parameters before it, and the parameters after a
+parameter with a default need one too. An argument that settles the parameter
+always wins over its default.
+
 ### Explicit type arguments
 
-Type arguments can be written after the function's name, all of them or none:
+Type arguments can be written after the function's name, all of them or none,
+or all but trailing ones that have a default:
 
 <!-- no-check -->
 ```kod

@@ -9301,7 +9301,20 @@ type Codegen = shared struct {
     func call_type_args(self, anon fn_ref: FnRef, args: [ast.CallArg], chain: int64, report: bool) -> [TypeKind] {
         let sig = fn_ref.sig
         if chain != 0 {
-            return self.generic_type_args(chain, name: fn_ref.name, param_count: len(sig.type_params), :report)
+            // Trailing type parameters with a default may be left out.
+            let given = len(self.index_chain_args(chain))
+            let count = len(sig.type_params)
+            if given < count and given > 0 and self.has_type_param_default(sig, index: given) {
+                mut kinds = self.generic_type_args(chain, name: fn_ref.name, param_count: given, :report)
+                if len(kinds) == 0 {
+                    return kinds
+                }
+                for i in given..count {
+                    kinds += [self.type_param_default(sig, index: i, before: kinds)]
+                }
+                return kinds
+            }
+            return self.generic_type_args(chain, name: fn_ref.name, param_count: count, :report)
         }
         let bound = self.settled_type_args(fn_ref, :args)
         for kind in bound {
@@ -9327,7 +9340,33 @@ type Codegen = shared struct {
                 self.settle_type_params(param.typ, kind: self.infer_kind(args[ai].value), :sig, :bound)
             }
         }
+        for i, kind in bound.kinds {
+            if kind is .KUnknown {
+                bound.kinds[i] = self.type_param_default(sig, index: i, before: bound.kinds[..i])
+            }
+        }
         return bound.kinds
+    }
+
+    // Type parameter `index`'s default, with the parameters before it as
+    // `before`; unknown when it has none.
+    func type_param_default(self, anon sig: SigInfo, index: int64, before: [TypeKind]) -> TypeKind {
+        if not self.has_type_param_default(sig, :index) {
+            return .KUnknown
+        }
+        let decl = sig.src_p.func_decls[sig.decl_id]
+        let saved_ctx = self.enter(sig.src_p, names: decl.type_params[..index], args: before)
+        let kind = self.resolve_type(decl.type_param_defaults[index])
+        self.leave(saved_ctx)
+        return kind
+    }
+
+    func has_type_param_default(self, anon sig: SigInfo, index: int64) -> bool {
+        if sig.decl_id <= 0 {
+            return false
+        }
+        let defaults = sig.src_p.func_decls[sig.decl_id].type_param_defaults
+        return index < len(defaults) and defaults[index] != 0
     }
 
     // The instance of the function for `type_args`, which may not be queued yet.
@@ -15712,6 +15751,7 @@ type Codegen = shared struct {
             match decl {
                 .Func(decl_id) -> {
                     let fd = self.p.func_decls[decl_id]
+                    self.check_type_param_defaults(fd)
                     self.subst_names = fd.type_params
                     self.check_sig_types(fd.params, return_typ: fd.return_typ)
                     self.subst_names = saved_names
@@ -15769,6 +15809,14 @@ type Codegen = shared struct {
         }
     }
 
+    // A type parameter's default sees only the type parameters before it.
+    func check_type_param_defaults(self, anon fd: ast.FuncDecl) -> none {
+        for i, default_typ in fd.type_param_defaults {
+            self.subst_names = fd.type_params[..i]
+            self.check_type_expr(default_typ)
+        }
+    }
+
     func check_sig_types(self, anon params: [ast.Param], return_typ: int64) -> none {
         for param in params {
             self.check_type_expr(param.typ)
@@ -15793,6 +15841,7 @@ type Codegen = shared struct {
                         }
                     }
                     if len(fd.type_params) > 0 {
+                        self.check_type_param_defaults(fd)
                         self.subst_names = fd.type_params
                         self.check_sig_types(fd.params, return_typ: fd.return_typ)
                         self.check_param_order(fd, fd.name)
